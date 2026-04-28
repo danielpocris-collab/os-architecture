@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["kernel", "xtask"]
+default-members = ["xtask"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = ["AXON Authors"]
+repository = "https://github.com/axon-os/axon"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+debug = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = 2

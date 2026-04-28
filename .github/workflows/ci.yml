@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add rust-src rustfmt clippy llvm-tools-preview
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 expect
+
+      - name: Build kernel (release)
+        run: cargo xtask build --release
+
+      - name: Boot kernel and verify banner via expect
+        run: |
+          KERNEL=target/x86_64-axon/release/axon-kernel
+          test -f "$KERNEL"
+          cat > boot.expect <<'EOF'
+          set timeout 30
+          spawn qemu-system-x86_64 -machine q35 -cpu max -m 256M -no-reboot -no-shutdown -serial stdio -display none -kernel target/x86_64-axon/release/axon-kernel
+          expect {
+              "AXON kernel" {
+                  expect "kernel_main reached. halting."
+                  send_user "\nBOOT OK\n"
+                  exit 0
+              }
+              timeout { send_user "\nTIMEOUT\n"; exit 1 }
+          }
+          EOF
+          expect boot.expect
+
+      - name: clippy
+        run: cargo xtask clippy
+
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all -- --check

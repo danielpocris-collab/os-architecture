@@ -1,0 +1,26 @@
+[package]
+name = "axon-kernel"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "axon_kernel"
+crate-type = ["rlib"]
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "axon-kernel"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+
+[features]
+default = []

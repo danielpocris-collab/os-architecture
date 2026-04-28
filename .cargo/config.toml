@@ -1,0 +1,14 @@
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+target-applies-to-host = false
+json-target-spec = true
+
+[build]
+target = "targets/x86_64-axon.json"
+
+[alias]
+# --target x86_64-pc-windows-msvc overrides the workspace default target so
+# that xtask (a host tool using std) compiles for the build machine, not for
+# the bare-metal x86_64-axon kernel target.
+xtask = "run --package xtask --target-dir target/xtask --target x86_64-pc-windows-msvc --"
