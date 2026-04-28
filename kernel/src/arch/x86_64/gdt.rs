@@ -1,11 +1,13 @@
 //! Permanent GDT + TSS for x86_64.
 //!
-//! Layout (M4):
+//! Layout (M8):
 //!   0x00  null
 //!   0x08  kernel code 64-bit (CS)
 //!   0x10  kernel data         (DS/SS)
 //!   0x18  TSS descriptor low  (16-byte system descriptor)
 //!   0x20  TSS descriptor high
+//!   0x28  user data  DPL=3
+//!   0x30  user code  DPL=3, L=1
 
 use core::arch::global_asm;
 use core::mem::size_of;
@@ -15,6 +17,8 @@ use core::mem::size_of;
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 pub const TSS_SEL:   u16 = 0x18;
+pub const USER_DS:   u16 = 0x28;
+pub const USER_CS:   u16 = 0x30;
 
 /// IST slot for the double-fault handler (1-indexed by hardware).
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -55,9 +59,9 @@ static mut TSS: Tss = Tss {
 // ── GDT ───────────────────────────────────────────────────────────────────
 
 #[repr(C, align(8))]
-struct Gdt([u64; 5]);
+struct Gdt([u64; 7]);
 
-static mut GDT: Gdt = Gdt([0u64; 5]);
+static mut GDT: Gdt = Gdt([0u64; 7]);
 
 // ── Table pointer (for lgdt / lidt) ──────────────────────────────────────
 
@@ -134,6 +138,10 @@ pub unsafe fn init() {
     let kcode: u64 = (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53) | (1 << 55);
     // 64-bit data: W=1, P=1, S=1, G=1.
     let kdata: u64 = (1 << 41) | (1 << 44) | (1 << 47) | (1 << 55);
+    // User data DPL=3: same as kdata but DPL bits (45,46) set.
+    let udata: u64 = kdata | (3 << 45);
+    // User code DPL=3: same as kcode but DPL bits (45,46) set.
+    let ucode: u64 = kcode | (3 << 45);
 
     unsafe {
         GDT.0[0] = 0;
@@ -141,6 +149,8 @@ pub unsafe fn init() {
         GDT.0[2] = kdata;
         GDT.0[3] = tss_lo;
         GDT.0[4] = tss_hi;
+        GDT.0[5] = udata;
+        GDT.0[6] = ucode;
     }
 
     let ptr = TablePtr {
@@ -155,5 +165,19 @@ pub unsafe fn init() {
             KERNEL_DS as u64,
             TSS_SEL   as u64,
         );
+    }
+}
+
+/// Update TSS.RSP0 — the kernel stack pointer used when an interrupt fires
+/// from ring-3. Must be called before switching to user mode.
+///
+/// # Safety
+/// GDT/TSS must be loaded (`init()` called). Single-CPU, no races.
+pub unsafe fn set_tss_rsp0(rsp: u64) {
+    unsafe {
+        core::ptr::addr_of_mut!(TSS).cast::<u8>()
+            .add(core::mem::offset_of!(Tss, rsp))
+            .cast::<u64>()
+            .write(rsp);
     }
 }

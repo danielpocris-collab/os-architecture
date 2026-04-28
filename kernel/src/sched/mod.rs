@@ -56,6 +56,7 @@ pub struct Task {
     pub name:    &'static str,
     pub state:   State,
     pub context: Context,
+    #[allow(dead_code)]
     stack:       Vec<u8>, // backing store (owned, never moved after init)
 }
 

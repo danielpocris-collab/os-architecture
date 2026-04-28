@@ -4,6 +4,7 @@ pub mod boot;
 pub mod gdt;
 pub mod idt;
 pub mod io;
+pub mod syscall;
 
 /// Disable interrupts and halt the CPU forever.
 ///

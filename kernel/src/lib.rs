@@ -21,6 +21,7 @@ pub mod drivers;
 pub mod mm;
 pub mod panic;
 pub mod sched;
+pub mod syscall;
 pub mod time;
 
 /// Higher-half kernel virtual base.
@@ -109,8 +110,149 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     sched::selftest();
 
-    drivers::uart::write_str("[kernel] M7 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M8: SYSCALL/SYSRET infrastructure + user-mode execution.
+    // ------------------------------------------------------------------
+    // SAFETY: GDT loaded; interrupts currently disabled (cli in IDT init).
+    unsafe { m8_init_and_test() };
+
+    drivers::uart::write_str("[kernel] M8 complete — halting.\r\n");
     arch::halt_forever()
+}
+
+/// M8 setup + self-test: install SYSCALL, jump to ring-3, handle syscalls.
+///
+/// # Safety
+/// Called once after M7 with GDT loaded.
+unsafe fn m8_init_and_test() {
+    use core::fmt::Write;
+    use mm::pmm::{alloc_pages, AllocFlags};
+    use mm::types::{MapFlags, Prot, VirtAddr, PAGE_SIZE};
+    use mm::vmm::pgtable::{current_pml4, flush_page, map_page};
+
+    let mut w = drivers::uart::Writer;
+
+    // ── Per-CPU syscall stack (4 KiB) ─────────────────────────────────────
+    let kstack_handle = alloc_pages(0, AllocFlags { zero: true })
+        .expect("m8: alloc syscall stack");
+    let kstack_phys = kstack_handle.phys;
+    core::mem::forget(kstack_handle);
+    // Top of kernel syscall stack (stack grows downward).
+    let kstack_top = (kstack_phys.0 + KERNEL_VBASE + PAGE_SIZE) as u64;
+
+    // Update TSS.RSP0 so interrupts from ring-3 also land on this stack.
+    unsafe { arch::x86_64::gdt::set_tss_rsp0(kstack_top) };
+
+    // ── Init SYSCALL MSRs ─────────────────────────────────────────────────
+    unsafe { arch::x86_64::syscall::init(kstack_top) };
+
+    // ── User code page ────────────────────────────────────────────────────
+    // Tiny "user program" machine code:
+    //   mov rdi, 1          ; fd=1
+    //   lea rsi, [rip+msg]  ; buf
+    //   mov rdx, 5          ; len=5
+    //   mov rax, 1          ; SYS_WRITE
+    //   syscall
+    //   mov rdi, 0          ; exit code
+    //   mov rax, 60         ; SYS_EXIT
+    //   syscall
+    //   msg: db "hi!\n\0"
+    //
+    // Assembled bytes (x86_64):
+    // Layout:
+    //   0:  mov rdi,1  (7)
+    //   7:  lea rsi,[rip+0x20]  (7)  rip=14, msg at 46, 46-14=32=0x20
+    //  14:  mov rdx,5  (7)
+    //  21:  mov rax,1  (7)
+    //  28:  syscall    (2)
+    //  30:  mov rdi,0  (7)
+    //  37:  mov rax,60 (7)
+    //  44:  syscall    (2)
+    //  46:  "hi!\n\0"  (5)
+    #[rustfmt::skip]
+    static USER_CODE: [u8; 51] = [
+        0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00, // mov rdi, 1
+        0x48, 0x8D, 0x35, 0x20, 0x00, 0x00, 0x00, // lea rsi, [rip+0x20]
+        0x48, 0xC7, 0xC2, 0x05, 0x00, 0x00, 0x00, // mov rdx, 5
+        0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, // mov rax, 1 (SYS_WRITE)
+        0x0F, 0x05,                                // syscall
+        0x48, 0xC7, 0xC7, 0x00, 0x00, 0x00, 0x00, // mov rdi, 0
+        0x48, 0xC7, 0xC0, 0x3C, 0x00, 0x00, 0x00, // mov rax, 60 (SYS_EXIT)
+        0x0F, 0x05,                                // syscall
+        b'h', b'i', b'!', b'\n', b'\0',           // msg (5 bytes)
+    ];
+
+    let ucode_handle = alloc_pages(0, AllocFlags { zero: true })
+        .expect("m8: alloc user code page");
+    let ucode_phys = ucode_handle.phys;
+    core::mem::forget(ucode_handle);
+
+    // Copy user code into the fresh page (via higher-half mapping).
+    let ucode_virt_kern = (ucode_phys.0 + KERNEL_VBASE) as *mut u8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            USER_CODE.as_ptr(),
+            ucode_virt_kern,
+            USER_CODE.len(),
+        );
+    }
+
+    // ── User stack page ───────────────────────────────────────────────────
+    let ustack_handle = alloc_pages(0, AllocFlags { zero: true })
+        .expect("m8: alloc user stack page");
+    let ustack_phys = ustack_handle.phys;
+    core::mem::forget(ustack_handle);
+
+    // ── Choose user virtual addresses ─────────────────────────────────────
+    // Use low user-space VAs that don't clash with kernel or identity map.
+    let user_code_va  = VirtAddr::new(0x0040_0000);        // 4 MiB
+    let user_stack_va = VirtAddr::new(0x0080_0000);        // 8 MiB
+    let user_rsp      = (user_stack_va.0 + PAGE_SIZE) as u64;
+
+    let pml4 = current_pml4();
+    let uflags = MapFlags::USER;
+
+    unsafe {
+        map_page(pml4, user_code_va,  ucode_phys,  Prot::RX, uflags)
+            .expect("m8: map user code");
+        map_page(pml4, user_stack_va, ustack_phys, Prot::RW, uflags)
+            .expect("m8: map user stack");
+        flush_page(user_code_va);
+        flush_page(user_stack_va);
+    }
+
+    let _ = writeln!(w, "[m8] user code={:#x} stack_top={:#x}", user_code_va.0, user_rsp);
+
+    // ── iretq to ring-3 ───────────────────────────────────────────────────
+    // Stack frame for iretq (pushed in reverse order):
+    //   SS  (ring-3 data selector, RPL=3)
+    //   RSP (user stack pointer)
+    //   RFLAGS (IF=1, IOPL=0)
+    //   CS  (ring-3 code selector, RPL=3)
+    //   RIP (user code entry)
+    use arch::x86_64::gdt::{USER_CS, USER_DS};
+    let user_cs  = (USER_CS as u64) | 3;
+    let user_ss  = (USER_DS as u64) | 3;
+    let user_rip = user_code_va.0 as u64;
+    let rflags   = 0x200u64; // IF=1
+
+    unsafe {
+        core::arch::asm!(
+            // Build iretq frame on the stack.
+            "push {ss}",
+            "push {rsp_user}",
+            "push {rflags}",
+            "push {cs}",
+            "push {rip}",
+            "iretq",
+            ss      = in(reg) user_ss,
+            rsp_user= in(reg) user_rsp,
+            rflags  = in(reg) rflags,
+            cs      = in(reg) user_cs,
+            rip     = in(reg) user_rip,
+            options(nostack, noreturn),
+        );
+    }
 }
 
 fn pmm_selftest() {
