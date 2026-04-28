@@ -194,7 +194,25 @@ global_asm!(
         addq  $16, %rsp         // discard vector + error
         iretq
 
-    // Stub address table (entries 0-31 only; 32-255 left absent in IDT).
+    // PIC IRQ stubs: vectors 32-47 (IRQ0-15), no error code.
+    isr_no_err 32   // IRQ0  PIT timer
+    isr_no_err 33   // IRQ1  PS/2 keyboard
+    isr_no_err 34   // IRQ2  PIC cascade (never fires)
+    isr_no_err 35   // IRQ3  COM2
+    isr_no_err 36   // IRQ4  COM1
+    isr_no_err 37   // IRQ5  LPT2
+    isr_no_err 38   // IRQ6  floppy
+    isr_no_err 39   // IRQ7  spurious master PIC
+    isr_no_err 40   // IRQ8  RTC
+    isr_no_err 41   // IRQ9  ACPI
+    isr_no_err 42   // IRQ10 free
+    isr_no_err 43   // IRQ11 free
+    isr_no_err 44   // IRQ12 PS/2 mouse
+    isr_no_err 45   // IRQ13 FPU
+    isr_no_err 46   // IRQ14 ATA primary
+    isr_no_err 47   // IRQ15 spurious slave PIC / ATA secondary
+
+    // Stub address table: entries 0-47.
     .section .rodata
     .global isr_stub_table
     isr_stub_table:
@@ -230,12 +248,28 @@ global_asm!(
         .quad isr_stub_29
         .quad isr_stub_30
         .quad isr_stub_31
+        .quad isr_stub_32
+        .quad isr_stub_33
+        .quad isr_stub_34
+        .quad isr_stub_35
+        .quad isr_stub_36
+        .quad isr_stub_37
+        .quad isr_stub_38
+        .quad isr_stub_39
+        .quad isr_stub_40
+        .quad isr_stub_41
+        .quad isr_stub_42
+        .quad isr_stub_43
+        .quad isr_stub_44
+        .quad isr_stub_45
+        .quad isr_stub_46
+        .quad isr_stub_47
     "#,
     options(att_syntax),
 );
 
 unsafe extern "C" {
-    static isr_stub_table: [u64; 32];
+    static isr_stub_table: [u64; 48];
 }
 
 // ── Rust exception dispatcher ─────────────────────────────────────────────
@@ -247,9 +281,8 @@ pub extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
 
     match frame.vector {
         3 => {
-            // #BP — Breakpoint. Used for the M4 self-test; just return.
-            let _ = writeln!(w,
-                "[idt] #BP at rip={:#x}", frame.rip);
+            // #BP — Breakpoint (self-test).
+            let _ = writeln!(w, "[idt] #BP at rip={:#x}", frame.rip);
         }
         14 => {
             // #PF — Page Fault.
@@ -260,12 +293,25 @@ pub extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
                 cr2, frame.error, frame.rip);
             panic!("page fault");
         }
+        32..=47 => {
+            // PIC hardware IRQ.
+            let irq = (frame.vector - 32) as u8;
+            dispatch_irq(irq);
+            unsafe { pic_eoi(irq) };
+        }
         v => {
             let _ = writeln!(w,
                 "[idt] exception vec={v}  err={:#x}  rip={:#x}  rsp={:#x}",
                 frame.error, frame.rip, frame.rsp);
             panic!("unhandled exception {v}");
         }
+    }
+}
+
+fn dispatch_irq(irq: u8) {
+    match irq {
+        0 => crate::time::tick(),   // PIT timer → monotonic clock
+        _  => {}                     // other IRQs silently ignored for now
     }
 }
 
@@ -281,22 +327,53 @@ const ICW4_8086: u8  = 0x01; // 8086 mode
 
 /// Remap PIC: master → vectors 32-39, slave → 40-47, then mask all IRQs.
 unsafe fn pic_remap_and_mask() {
-    // ICW1: start init sequence
     unsafe {
-        io::outb(PIC1_CMD, ICW1_INIT);
-        io::outb(PIC2_CMD, ICW1_INIT);
-        // ICW2: vector offsets
-        io::outb(PIC1_DATA, 32);  // master: IRQ0 → vector 32
-        io::outb(PIC2_DATA, 40);  // slave:  IRQ8 → vector 40
-        // ICW3: cascade
-        io::outb(PIC1_DATA, 0x04); // master: slave on IRQ2 (bit 2)
-        io::outb(PIC2_DATA, 0x02); // slave: cascade identity = 2
-        // ICW4: 8086 mode
+        io::outb(PIC1_CMD,  ICW1_INIT);
+        io::outb(PIC2_CMD,  ICW1_INIT);
+        io::outb(PIC1_DATA, 32);        // master base vector
+        io::outb(PIC2_DATA, 40);        // slave base vector
+        io::outb(PIC1_DATA, 0x04);      // master: slave on IRQ2
+        io::outb(PIC2_DATA, 0x02);      // slave: cascade id = 2
         io::outb(PIC1_DATA, ICW4_8086);
         io::outb(PIC2_DATA, ICW4_8086);
-        // OCW1: mask all IRQs on both PICs
+        // Mask all IRQs initially.
         io::outb(PIC1_DATA, 0xFF);
         io::outb(PIC2_DATA, 0xFF);
+    }
+}
+
+/// Unmask (enable) a single PIC IRQ line (0-15).
+///
+/// # Safety
+/// Must be called after `pic_remap_and_mask`. IDT entry for the vector must
+/// be installed before unmasking.
+pub unsafe fn unmask_irq(irq: u8) {
+    debug_assert!(irq < 16);
+    unsafe {
+        if irq < 8 {
+            let mask = io::inb(PIC1_DATA) & !(1 << irq);
+            io::outb(PIC1_DATA, mask);
+        } else {
+            let line = irq - 8;
+            let mask = io::inb(PIC2_DATA) & !(1 << line);
+            io::outb(PIC2_DATA, mask);
+            // Also unmask IRQ2 (cascade) on master so slave interrupts reach CPU.
+            let master = io::inb(PIC1_DATA) & !(1 << 2);
+            io::outb(PIC1_DATA, master);
+        }
+    }
+}
+
+/// Send End-Of-Interrupt to the PIC(s).
+///
+/// # Safety
+/// Must be called at the end of every PIC IRQ handler.
+pub unsafe fn pic_eoi(irq: u8) {
+    unsafe {
+        if irq >= 8 {
+            io::outb(PIC2_CMD, 0x20); // EOI to slave
+        }
+        io::outb(PIC1_CMD, 0x20);     // EOI to master
     }
 }
 
@@ -309,7 +386,7 @@ unsafe fn pic_remap_and_mask() {
 pub unsafe fn init() {
     let stubs = unsafe { &isr_stub_table };
 
-    // Fill IDT entries 0-31.
+    // Fill IDT entries 0-47 (exceptions 0-31 + PIC IRQs 32-47).
     for (vec, &handler) in stubs.iter().enumerate() {
         let ist  = if vec == 8 { IST_DOUBLE_FAULT } else { 0 };
         let trap = vec == 3; // #BP uses a trap gate (preserves IF)

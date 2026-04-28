@@ -20,6 +20,7 @@ pub mod boot;
 pub mod drivers;
 pub mod mm;
 pub mod panic;
+pub mod time;
 
 /// Higher-half kernel virtual base.
 ///
@@ -89,7 +90,20 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
 
     mm::heap::selftest();
 
-    drivers::uart::write_str("[kernel] M5 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M6: PIT timer + IRQ0 + monotonic clock + TSC calibration.
+    // ------------------------------------------------------------------
+    // SAFETY: IDT active, interrupts enabled (sti done in idt::init).
+    unsafe { drivers::pit::init() };
+    // Unmask IRQ0 (PIT timer) so ticks start arriving.
+    unsafe { arch::x86_64::idt::unmask_irq(0) };
+
+    // Calibrate TSC against PIT ticks.
+    unsafe { time::calibrate_tsc() };
+
+    time::selftest();
+
+    drivers::uart::write_str("[kernel] M6 complete — halting.\r\n");
     arch::halt_forever()
 }
 

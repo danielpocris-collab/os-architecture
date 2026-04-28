@@ -4,4 +4,5 @@
 //! All real device drivers (Part IV of the architecture spec) live in
 //! userspace and are not in this tree.
 
+pub mod pit;
 pub mod uart;
