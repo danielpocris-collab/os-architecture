@@ -6,11 +6,14 @@
 //!
 //! Milestone progress:
 //!   M1 — boot to UART (complete)
-//!   M2 — PMM (buddy allocator, Multiboot2 region import) (current)
+//!   M2 — PMM (buddy allocator, Multiboot2 region import) (complete)
+//!   M3 — VMM (kernel page tables, section protection) (current)
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::missing_safety_doc)]
+
+extern crate alloc;
 
 pub mod arch;
 pub mod boot;
@@ -40,7 +43,7 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
         "\r\n",
         "===============================================\r\n",
         " AXON kernel — codename: AXON\r\n",
-        " milestone: M2 (PMM / buddy allocator)\r\n",
+        " milestone: M3 (VMM / kernel page tables)\r\n",
         " arch: x86_64  build: ", env!("CARGO_PKG_VERSION"), "\r\n",
         "===============================================\r\n",
     );
@@ -61,7 +64,32 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // Quick self-test: allocate one page and immediately free it.
     pmm_selftest();
 
-    drivers::uart::write_str("[kernel] M2 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M3: Build and install the permanent kernel page table.
+    // ------------------------------------------------------------------
+    // SAFETY: PMM is initialized; called once before any userspace exists.
+    unsafe { mm::vmm::init() };
+
+    mm::vmm::selftest();
+
+    // ------------------------------------------------------------------
+    // M4: Permanent GDT + TSS + IDT + PIC remap.
+    // ------------------------------------------------------------------
+    // SAFETY: VMM active; called once; interrupts currently disabled.
+    unsafe { arch::x86_64::gdt::init() };
+    unsafe { arch::x86_64::idt::init() };
+
+    arch::x86_64::idt::selftest();
+
+    // ------------------------------------------------------------------
+    // M5: Kernel heap (GlobalAllocator → alloc crate enabled).
+    // ------------------------------------------------------------------
+    // SAFETY: PMM + VMM active; called once.
+    unsafe { mm::heap::init() };
+
+    mm::heap::selftest();
+
+    drivers::uart::write_str("[kernel] M5 complete — halting.\r\n");
     arch::halt_forever()
 }
 

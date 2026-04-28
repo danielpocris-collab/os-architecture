@@ -1,6 +1,8 @@
 //! x86_64 arch support.
 
 pub mod boot;
+pub mod gdt;
+pub mod idt;
 pub mod io;
 
 /// Disable interrupts and halt the CPU forever.
