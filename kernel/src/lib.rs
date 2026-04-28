@@ -20,6 +20,7 @@ pub mod boot;
 pub mod drivers;
 pub mod mm;
 pub mod panic;
+pub mod sched;
 pub mod time;
 
 /// Higher-half kernel virtual base.
@@ -103,7 +104,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
 
     time::selftest();
 
-    drivers::uart::write_str("[kernel] M6 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M7: Cooperative scheduler — context switch, task spawn, yield.
+    // ------------------------------------------------------------------
+    sched::selftest();
+
+    drivers::uart::write_str("[kernel] M7 complete — halting.\r\n");
     arch::halt_forever()
 }
 
