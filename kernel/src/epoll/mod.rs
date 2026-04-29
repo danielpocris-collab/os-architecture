@@ -105,6 +105,12 @@ fn fd_ready(fd: u32) -> u32 {
                 }
                 // AXFS files and directories are always ready (no blocking I/O).
                 FileKind::Axfs(_) | FileKind::Dir(_) => EPOLLIN | EPOLLOUT,
+                FileKind::TcpConn(id) => {
+                    if crate::net::tcp::poll_recv(id) { EPOLLIN } else { 0 }
+                }
+                FileKind::TcpListener(id) => {
+                    if crate::net::tcp::poll_accept(id) { EPOLLIN } else { 0 }
+                }
             }
         }
     }

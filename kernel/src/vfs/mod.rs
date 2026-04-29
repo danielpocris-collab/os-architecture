@@ -22,6 +22,10 @@ pub enum FileKind {
     Axfs(crate::fs::FileId),
     /// An open AXFS directory.  `offset` is the readdir cursor (item index).
     Dir(crate::fs::DirId),
+    /// An established TCP connection endpoint.
+    TcpConn(crate::net::tcp::ConnId),
+    /// A TCP listener (passive open).
+    TcpListener(crate::net::tcp::ListenId),
 }
 
 struct File {
@@ -84,6 +88,22 @@ pub fn open_uart() -> i32 {
 /// Open an IPC channel as a bidirectional file.  Returns the new fd or -1.
 pub fn open_chan(id: ChanId) -> i32 {
     match alloc_fd(&mut FD_TABLE.lock(), FileKind::Chan(id)) {
+        Some(fd) => fd as i32,
+        None     => -1,
+    }
+}
+
+/// Open an fd for an established TCP connection.
+pub fn open_tcp_conn(id: crate::net::tcp::ConnId) -> i32 {
+    match alloc_fd(&mut FD_TABLE.lock(), FileKind::TcpConn(id)) {
+        Some(fd) => fd as i32,
+        None     => -1,
+    }
+}
+
+/// Open an fd for a TCP listener.
+pub fn open_tcp_listener(id: crate::net::tcp::ListenId) -> i32 {
+    match alloc_fd(&mut FD_TABLE.lock(), FileKind::TcpListener(id)) {
         Some(fd) => fd as i32,
         None     => -1,
     }
@@ -157,7 +177,11 @@ pub fn write(fd: u32, buf: &[u8]) -> isize {
             file.offset += n;
             n as isize
         }
-        FileKind::Dir(_) => -9, // EISDIR
+        FileKind::Dir(_)         => -9, // EISDIR
+        FileKind::TcpListener(_) => -9, // can't write to listener
+        FileKind::TcpConn(id) => {
+            crate::net::tcp::send(id, buf) as isize
+        }
     }).unwrap_or(-9)
 }
 
@@ -182,6 +206,11 @@ pub fn read(fd: u32, buf: &mut [u8]) -> isize {
         }
         // Reading a Dir fd serialises entries: [is_dir:u8][nlen:u8][name…]
         // offset tracks bytes already consumed from the serialised stream.
+        FileKind::TcpListener(_) => 0, // accept via syscall, not read
+        FileKind::TcpConn(id) => {
+            let n = crate::net::tcp::recv(id, buf);
+            n as isize
+        }
         FileKind::Dir(did) => {
             let items = crate::fs::list_dir(did);
             // Serialise all items into a temporary buffer.
@@ -217,7 +246,11 @@ pub fn try_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
             file.offset += n;
             Some(n)
         }
-        _ => None, // Uart, Chan, PipeWrite, Dir
+        FileKind::TcpConn(id) => {
+            let n = crate::net::tcp::recv(id, buf);
+            if n == 0 { None } else { Some(n) }
+        }
+        _ => None, // Uart, Chan, PipeWrite, Dir, TcpListener
     }).flatten()
 }
 
@@ -247,9 +280,16 @@ pub fn seek(fd: u32, offset: i64, whence: u32) -> Option<u64> {
     }).flatten()
 }
 
-/// Close a file descriptor.
+/// Close a file descriptor, releasing any associated kernel resource.
 pub fn close(fd: u32) {
     let mut t = FD_TABLE.lock();
     if fd as usize >= MAX_FDS { return; }
-    t.0[fd as usize] = None;
+    if let Some(file) = t.0[fd as usize].take() {
+        drop(t);
+        match file.kind {
+            FileKind::TcpConn(id)     => crate::net::tcp::close_conn(id),
+            FileKind::TcpListener(id) => crate::net::tcp::close_listener(id),
+            _ => {}
+        }
+    }
 }

@@ -62,6 +62,9 @@ pub const SYS_FS_MKDIR:      u64 = 514; // fs_mkdir(path_ptr, path_len)
 pub const SYS_FS_RMDIR:      u64 = 515; // fs_rmdir(path_ptr, path_len)
 pub const SYS_FS_OPENDIR:    u64 = 516; // fs_opendir(path_ptr, path_len) → fd
 pub const SYS_FS_READDIR:    u64 = 517; // fs_readdir(dir_fd, buf_ptr, buf_len) → bytes
+pub const SYS_TCP_LISTEN:    u64 = 518; // tcp_listen(port) → listener_fd
+pub const SYS_TCP_CONNECT:   u64 = 519; // tcp_connect(dst_port) → conn_fd
+pub const SYS_TCP_ACCEPT:    u64 = 520; // tcp_accept(listener_fd) → conn_fd
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -112,6 +115,9 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_FS_RMDIR      => sys_fs_rmdir(a0, a1),
         SYS_FS_OPENDIR    => sys_fs_opendir(a0, a1),
         SYS_FS_READDIR    => sys_fs_readdir(a0, a1, a2),
+        SYS_TCP_LISTEN    => sys_tcp_listen(a0),
+        SYS_TCP_CONNECT   => sys_tcp_connect(a0),
+        SYS_TCP_ACCEPT    => sys_tcp_accept(a0),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -596,6 +602,49 @@ fn sys_fstat(fd: u64) -> u64 {
             }
         }
         _ => u64::MAX,
+    }
+}
+
+// ── M35: TCP loopback streams ─────────────────────────────────────────────
+
+/// tcp_listen(port) — open a TCP listener on `port`.  Returns listener_fd.
+fn sys_tcp_listen(port: u64) -> u64 {
+    match crate::net::tcp::listen(port as u16) {
+        Some(id) => {
+            let fd = crate::vfs::open_tcp_listener(id);
+            if fd < 0 { u64::MAX } else { fd as u64 }
+        }
+        None => u64::MAX,
+    }
+}
+
+/// tcp_connect(dst_port) — connect to a local TCP listener.  Returns conn_fd.
+fn sys_tcp_connect(dst_port: u64) -> u64 {
+    match crate::net::tcp::connect(dst_port as u16) {
+        Some(id) => {
+            let fd = crate::vfs::open_tcp_conn(id);
+            if fd < 0 { u64::MAX } else { fd as u64 }
+        }
+        None => u64::MAX,
+    }
+}
+
+/// tcp_accept(listener_fd) — accept next connection.  Returns conn_fd.
+fn sys_tcp_accept(listener_fd: u64) -> u64 {
+    let kind = match crate::vfs::get_kind(listener_fd as u32) {
+        Some(k) => k,
+        None    => return u64::MAX,
+    };
+    let lid = match kind {
+        crate::vfs::FileKind::TcpListener(id) => id,
+        _ => return u64::MAX,
+    };
+    match crate::net::tcp::accept(lid) {
+        Some(conn_id) => {
+            let fd = crate::vfs::open_tcp_conn(conn_id);
+            if fd < 0 { u64::MAX } else { fd as u64 }
+        }
+        None => u64::MAX,
     }
 }
 

@@ -262,7 +262,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m34_selftest();
 
-    drivers::uart::write_str("[kernel] M34 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M35: TCP loopback — connection-oriented byte streams.
+    // ------------------------------------------------------------------
+    m35_selftest();
+
+    drivers::uart::write_str("[kernel] M35 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -402,6 +407,81 @@ unsafe fn m8_init_and_test() {
 }
 
 /// M29: TLS self-test.
+/// M35: TCP loopback self-test.
+fn m35_selftest() {
+    use core::fmt::Write as _;
+    use net::tcp;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── listen + connect (3-way handshake simulated) ───────────────────────
+    let lid = tcp::listen(8080).expect("m35: tcp::listen");
+    assert_eq!(tcp::listener_count(), 1, "m35: one listener");
+
+    let client = tcp::connect(8080).expect("m35: tcp::connect");
+    assert_eq!(tcp::conn_count(), 2, "m35: two endpoints (client + server)");
+
+    let server = tcp::accept(lid).expect("m35: tcp::accept");
+    let _ = writeln!(w, "[m35-test] listen + connect + accept              PASS");
+
+    // ── bidirectional data transfer ────────────────────────────────────────
+    let sent = tcp::send(client, b"Hello, server!");
+    assert_eq!(sent, 14, "m35: client send bytes");
+
+    let mut rbuf = [0u8; 64];
+    let n = tcp::recv(server, &mut rbuf);
+    assert_eq!(n, 14, "m35: server recv bytes");
+    assert_eq!(&rbuf[..n], b"Hello, server!", "m35: server recv data");
+    let _ = writeln!(w, "[m35-test] client→server data transfer            PASS");
+
+    let sent2 = tcp::send(server, b"Hi, client!");
+    assert_eq!(sent2, 11, "m35: server send bytes");
+    let n2 = tcp::recv(client, &mut rbuf);
+    assert_eq!(n2, 11, "m35: client recv bytes");
+    assert_eq!(&rbuf[..n2], b"Hi, client!", "m35: client recv data");
+    let _ = writeln!(w, "[m35-test] server→client data transfer            PASS");
+
+    // ── poll_recv ─────────────────────────────────────────────────────────
+    assert!(!tcp::poll_recv(client), "m35: poll_recv empty = false");
+    tcp::send(server, b"ping");
+    assert!(tcp::poll_recv(client),  "m35: poll_recv data = true");
+    tcp::recv(client, &mut rbuf); // drain
+    let _ = writeln!(w, "[m35-test] poll_recv                              PASS");
+
+    // ── half-close: peer sees EOF on recv ─────────────────────────────────
+    tcp::close_conn(server);
+    // After server closes, client should see EOF (poll_recv true for EOF).
+    assert!(tcp::poll_recv(client), "m35: poll_recv after peer close = true (EOF)");
+    let eof = tcp::recv(client, &mut rbuf);
+    assert_eq!(eof, 0, "m35: recv returns 0 at EOF");
+    let _ = writeln!(w, "[m35-test] half-close EOF signalling              PASS");
+
+    // ── VFS integration: write/read through fd ────────────────────────────
+    let lid2   = tcp::listen(9090).expect("m35: listen 9090");
+    let cid2   = tcp::connect(9090).expect("m35: connect 9090");
+    let sid2   = tcp::accept(lid2).expect("m35: accept 9090");
+
+    let cfd = vfs::open_tcp_conn(cid2) as u32;
+    let sfd = vfs::open_tcp_conn(sid2) as u32;
+
+    let wn = vfs::write(cfd, b"stream data");
+    assert_eq!(wn, 11, "m35: vfs::write on TcpConn");
+    let rn = vfs::read(sfd, &mut rbuf);
+    assert_eq!(rn, 11, "m35: vfs::read on TcpConn");
+    assert_eq!(&rbuf[..11], b"stream data", "m35: VFS TCP data");
+    let _ = writeln!(w, "[m35-test] VFS read/write on TcpConn fd          PASS");
+
+    // close cleans up
+    vfs::close(cfd);
+    vfs::close(sfd);
+    tcp::close_conn(client);
+    tcp::close_listener(lid);
+    tcp::close_listener(lid2);
+    assert_eq!(tcp::conn_count(),     0, "m35: no conns remain");
+    assert_eq!(tcp::listener_count(), 0, "m35: no listeners remain");
+    let _ = writeln!(w, "[m35-test] cleanup                                PASS");
+}
+
 /// M34: AXFS directories self-test.
 fn m34_selftest() {
     use core::fmt::Write as _;

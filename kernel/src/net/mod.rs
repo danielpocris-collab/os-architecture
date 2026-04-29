@@ -1,4 +1,4 @@
-//! Minimal network stack — M28.
+//! Minimal network stack — M28/M35.
 //!
 //! Implements a loopback-only UDP/IP stack in the kernel.  The goal is to
 //! establish the data-path types and the socket API so that userspace can
@@ -21,6 +21,8 @@
 //!   SYS_SOCK_BIND  = 515  sock_bind(sock_fd, port)
 //!   SYS_SOCK_SEND  = 516  sock_send(sock_fd, dst_ip, dst_port, buf, len)
 //!   SYS_SOCK_RECV  = 517  sock_recv(sock_fd, buf, len) → (src_ip, src_port, len)
+
+pub mod tcp;
 
 use alloc::vec::Vec;
 use spin::Mutex;
