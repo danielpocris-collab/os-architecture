@@ -32,6 +32,7 @@ pub mod process;
 pub mod sched;
 pub mod syscall;
 pub mod time;
+pub mod security;
 pub mod tls;
 pub mod vfs;
 pub mod vmo;
@@ -233,7 +234,14 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m29_selftest();
 
-    drivers::uart::write_str("[kernel] M29 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M30: Security hardening — NXE, SMEP/SMAP, W^X audit, guard pages.
+    // ------------------------------------------------------------------
+    // SAFETY: Permanent page table active; must run before any user task.
+    unsafe { security::enable_smep_smap() };
+    m30_selftest();
+
+    drivers::uart::write_str("[kernel] M30 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -373,6 +381,28 @@ unsafe fn m8_init_and_test() {
 }
 
 /// M29: TLS self-test.
+/// M30: security hardening self-test.
+fn m30_selftest() {
+    use core::fmt::Write as _;
+
+    let mut w = drivers::uart::Writer;
+
+    // NXE must be set by the boot stub.
+    assert!(security::assert_nxe(), "m30: EFER.NXE not set");
+    let _ = writeln!(w, "[m30-test] EFER.NXE active                        PASS");
+
+    // SMEP and SMAP were just enabled by enable_smep_smap().
+    let (smep, smap) = security::smep_smap_active();
+    assert!(smep, "m30: SMEP not active after enable");
+    assert!(smap, "m30: SMAP not active after enable");
+    let _ = writeln!(w, "[m30-test] CR4.SMEP + CR4.SMAP active             PASS");
+
+    // W^X audit: kernel half must have zero W^X pages.
+    let wx = security::count_wx_pages();
+    assert_eq!(wx, 0, "m30: {} W^X page(s) found in kernel mapping", wx);
+    let _ = writeln!(w, "[m30-test] W^X audit — 0 violations               PASS");
+}
+
 fn m29_selftest() {
     use core::fmt::Write as _;
     use tls::TlsBlock;
