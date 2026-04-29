@@ -1,10 +1,11 @@
-//! Virtual File System — M12/M17.
+//! Virtual File System — M12/M17/M32.
 //!
 //! Supported file kinds:
 //!   Uart            — COM1 UART (write-only; fds 1/2 = stdout/stderr)
 //!   Chan(ChanId)    — IPC channel (read/write)
 //!   PipeRead(id)    — read end of a pipe  (M17)
 //!   PipeWrite(id)   — write end of a pipe (M17)
+//!   Axfs(FileId)    — AXFS named file (read/write with seek)  (M32)
 
 use spin::Mutex;
 use crate::ipc::{self, ChanId, Message};
@@ -17,10 +18,14 @@ pub enum FileKind {
     Chan(ChanId),
     PipeRead(ChanId),
     PipeWrite(ChanId),
+    /// An open AXFS file.  `offset` lives in `File` (not here, since FileKind is Copy).
+    Axfs(crate::fs::FileId),
 }
 
 struct File {
     kind:   FileKind,
+    /// Sequential read/write position; only meaningful for `FileKind::Axfs`.
+    offset: usize,
     #[allow(dead_code)]
     refcnt: u32,
 }
@@ -44,11 +49,18 @@ static FD_TABLE: Mutex<FdTable> = Mutex::new(FdTable::empty());
 fn alloc_fd(table: &mut FdTable, kind: FileKind) -> Option<u32> {
     for (i, slot) in table.0.iter_mut().enumerate() {
         if slot.is_none() {
-            *slot = Some(File { kind, refcnt: 1 });
+            *slot = Some(File { kind, offset: 0, refcnt: 1 });
             return Some(i as u32);
         }
     }
     None
+}
+
+/// Execute `f` with mutable access to the `File` at `fd`.
+fn with_fd<R, F: FnOnce(&mut File) -> R>(fd: u32, f: F) -> Option<R> {
+    let mut t = FD_TABLE.lock();
+    if fd as usize >= MAX_FDS { return None; }
+    t.0[fd as usize].as_mut().map(f)
 }
 
 pub fn get_kind(fd: u32) -> Option<FileKind> {
@@ -70,6 +82,14 @@ pub fn open_uart() -> i32 {
 /// Open an IPC channel as a bidirectional file.  Returns the new fd or -1.
 pub fn open_chan(id: ChanId) -> i32 {
     match alloc_fd(&mut FD_TABLE.lock(), FileKind::Chan(id)) {
+        Some(fd) => fd as i32,
+        None     => -1,
+    }
+}
+
+/// Open an AXFS file by its `FileId`.  Returns the new fd or -1.
+pub fn open_axfs(id: crate::fs::FileId) -> i32 {
+    match alloc_fd(&mut FD_TABLE.lock(), FileKind::Axfs(id)) {
         Some(fd) => fd as i32,
         None     => -1,
     }
@@ -104,11 +124,7 @@ pub fn pipe(read_fd: &mut u32, write_fd: &mut u32) -> bool {
 
 /// Write `buf` to `fd`.  Returns bytes written, or negative errno.
 pub fn write(fd: u32, buf: &[u8]) -> isize {
-    let kind = match get_kind(fd) {
-        Some(k) => k,
-        None    => return -9,
-    };
-    match kind {
+    with_fd(fd, |file| match file.kind {
         FileKind::Uart => {
             if let Ok(s) = core::str::from_utf8(buf) {
                 crate::drivers::uart::write_str(s);
@@ -126,40 +142,53 @@ pub fn write(fd: u32, buf: &[u8]) -> isize {
             sent as isize
         }
         FileKind::PipeRead(_) => -9, // EBADF: can't write to read end
-    }
+        FileKind::Axfs(id) => {
+            let n = crate::fs::write_at(id, file.offset, buf);
+            file.offset += n;
+            n as isize
+        }
+    }).unwrap_or(-9)
 }
 
 /// Read up to `buf.len()` bytes from `fd`.  Returns bytes read, or negative.
 pub fn read(fd: u32, buf: &mut [u8]) -> isize {
-    let kind = match get_kind(fd) {
-        Some(k) => k,
-        None    => return -9,
-    };
-    let chan_id = match kind {
-        FileKind::Uart          => return 0, // no stdin
-        FileKind::Chan(id)
-        | FileKind::PipeRead(id) => id,
-        FileKind::PipeWrite(_)  => return -9,
-    };
-    let msg = match ipc::recv(chan_id) {
-        Some(m) => m,
-        None    => return -9,
-    };
-    let n = buf.len().min(64);
-    buf[..n].copy_from_slice(&msg.data[..n]);
-    n as isize
+    with_fd(fd, |file| match file.kind {
+        FileKind::Uart => 0, // no stdin
+        FileKind::PipeWrite(_) => -9,
+        FileKind::Chan(id) | FileKind::PipeRead(id) => {
+            let msg = match ipc::recv(id) {
+                Some(m) => m,
+                None    => return -9,
+            };
+            let n = buf.len().min(64);
+            buf[..n].copy_from_slice(&msg.data[..n]);
+            n as isize
+        }
+        FileKind::Axfs(id) => {
+            let n = crate::fs::read_at(id, file.offset, buf);
+            file.offset += n;
+            n as isize
+        }
+    }).unwrap_or(-9)
 }
 
 /// Try to read without blocking.  Returns `None` if the pipe/channel is empty.
 pub fn try_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
-    let chan_id = match get_kind(fd)? {
-        FileKind::Chan(id) | FileKind::PipeRead(id) => id,
-        _ => return None,
-    };
-    let msg = ipc::try_recv(chan_id)?;
-    let n = buf.len().min(64);
-    buf[..n].copy_from_slice(&msg.data[..n]);
-    Some(n)
+    with_fd(fd, |file| match file.kind {
+        FileKind::Chan(id) | FileKind::PipeRead(id) => {
+            let msg = ipc::try_recv(id)?;
+            let n = buf.len().min(64);
+            buf[..n].copy_from_slice(&msg.data[..n]);
+            Some(n)
+        }
+        FileKind::Axfs(id) => {
+            let n = crate::fs::read_at(id, file.offset, buf);
+            if n == 0 { return None; }
+            file.offset += n;
+            Some(n)
+        }
+        _ => None,
+    }).flatten()
 }
 
 /// Close a file descriptor.

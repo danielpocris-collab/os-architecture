@@ -53,6 +53,9 @@ pub const SYS_CAP_SEND:      u64 = 509; // cap_send(chan_handle, msg_ptr, cap_ha
 pub const SYS_CAP_RECV:      u64 = 510; // cap_recv(chan_handle, msg_ptr, out_handle_ptr)
 pub const SYS_SIGACTION:     u64 =  13; // sigaction(sig, handler_va, flags)
 pub const SYS_SIGRETURN:     u64 =  15; // sigreturn() — restore context from SigFrame
+pub const SYS_FS_OPEN:       u64 = 511; // fs_open(name_ptr, name_len, flags) → fd
+pub const SYS_FS_UNLINK:     u64 = 513; // fs_unlink(name_ptr, name_len)
+pub const SYS_FSTAT:         u64 =   5; // fstat(fd) → file size in bytes
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -94,6 +97,9 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_CAP_RECV      => sys_cap_recv(a0, a1, a2),
         SYS_SIGACTION     => sys_sigaction(a0, a1, a2),
         SYS_SIGRETURN     => sys_sigreturn(),
+        SYS_FS_OPEN       => sys_fs_open(a0, a1, a2),
+        SYS_FS_UNLINK     => sys_fs_unlink(a0, a1),
+        SYS_FSTAT         => sys_fstat(a0),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -512,6 +518,73 @@ fn sys_exec(elf_ptr: u64, elf_len: u64) -> u64 {
 
     let _ = pid;
     loaded.entry as u64
+}
+
+// ── M32: VFS-AXFS bridge syscalls ────────────────────────────────────────
+
+/// Open flags for `SYS_FS_OPEN`.
+pub const O_CREATE: u64 = 1 << 0; // create file if it does not exist
+pub const O_TRUNC:  u64 = 1 << 1; // truncate to zero on open (not yet implemented)
+
+/// fs_open(name_ptr, name_len, flags) — open (and optionally create) an AXFS file.
+///
+/// Returns the new fd on success, or `u64::MAX` on error.
+fn sys_fs_open(name_ptr: u64, name_len: u64, flags: u64) -> u64 {
+    let len = name_len as usize;
+    if len == 0 || len > crate::fs::MAX_NAME { return u64::MAX; }
+
+    let mut name_buf = [0u8; crate::fs::MAX_NAME];
+    // SAFETY: caller owns the mapping; copy_from_user uses STAC/CLAC.
+    if !unsafe { crate::security::copy_from_user(&mut name_buf[..len], name_ptr) } {
+        return u64::MAX;
+    }
+    let name = &name_buf[..len];
+
+    // Look up existing file; optionally create.
+    let fid = match crate::fs::lookup(name) {
+        Some(id) => id,
+        None if flags & O_CREATE != 0 => {
+            match crate::fs::create(name, 65536 /* default 64 KiB capacity */) {
+                Some(id) => id,
+                None     => return u64::MAX,
+            }
+        }
+        None => return u64::MAX,
+    };
+
+    let fd = crate::vfs::open_axfs(fid);
+    if fd < 0 { u64::MAX } else { fd as u64 }
+}
+
+/// fs_unlink(name_ptr, name_len) — delete a named AXFS file.
+fn sys_fs_unlink(name_ptr: u64, name_len: u64) -> u64 {
+    let len = name_len as usize;
+    if len == 0 || len > crate::fs::MAX_NAME { return u64::MAX; }
+
+    let mut name_buf = [0u8; crate::fs::MAX_NAME];
+    if !unsafe { crate::security::copy_from_user(&mut name_buf[..len], name_ptr) } {
+        return u64::MAX;
+    }
+    if crate::fs::unlink(&name_buf[..len]) { 0 } else { u64::MAX }
+}
+
+/// fstat(fd) — return the logical size (EOF) of an AXFS file fd.
+///
+/// Returns the size in bytes, or `u64::MAX` on error.
+fn sys_fstat(fd: u64) -> u64 {
+    let kind = match crate::vfs::get_kind(fd as u32) {
+        Some(k) => k,
+        None    => return u64::MAX,
+    };
+    match kind {
+        crate::vfs::FileKind::Axfs(id) => {
+            match crate::fs::file_size(id) {
+                Some(sz) => sz as u64,
+                None     => u64::MAX,
+            }
+        }
+        _ => u64::MAX,
+    }
 }
 
 // ── M31: signal syscalls ──────────────────────────────────────────────────

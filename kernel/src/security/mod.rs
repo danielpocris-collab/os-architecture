@@ -149,6 +149,41 @@ pub fn count_wx_pages() -> usize {
     wx_count
 }
 
+// ── SMAP-safe user-memory access ─────────────────────────────────────────
+
+/// Copy bytes from a user virtual address into `dst`.
+///
+/// Uses STAC/CLAC to temporarily allow supervisor access to user pages
+/// while SMAP is active.  Returns `false` if `src_va` is 0 (null).
+///
+/// # Safety
+/// `src_va..(src_va + dst.len())` must be mapped and readable in the
+/// current address space.
+pub unsafe fn copy_from_user(dst: &mut [u8], src_va: u64) -> bool {
+    if src_va == 0 { return false; }
+    unsafe {
+        core::arch::asm!("stac", options(nostack, nomem, preserves_flags));
+        core::ptr::copy_nonoverlapping(src_va as *const u8, dst.as_mut_ptr(), dst.len());
+        core::arch::asm!("clac", options(nostack, nomem, preserves_flags));
+    }
+    true
+}
+
+/// Copy bytes from `src` into a user virtual address.
+///
+/// # Safety
+/// `dst_va..(dst_va + src.len())` must be mapped and writable in the
+/// current address space.
+pub unsafe fn copy_to_user(dst_va: u64, src: &[u8]) -> bool {
+    if dst_va == 0 { return false; }
+    unsafe {
+        core::arch::asm!("stac", options(nostack, nomem, preserves_flags));
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst_va as *mut u8, src.len());
+        core::arch::asm!("clac", options(nostack, nomem, preserves_flags));
+    }
+    true
+}
+
 // ── Guard page ────────────────────────────────────────────────────────────
 
 /// Unmap `va` in the current PML4 to create a guard page.
