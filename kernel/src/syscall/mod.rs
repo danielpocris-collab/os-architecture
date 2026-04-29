@@ -65,6 +65,9 @@ pub const SYS_FS_READDIR:    u64 = 517; // fs_readdir(dir_fd, buf_ptr, buf_len) 
 pub const SYS_TCP_LISTEN:    u64 = 518; // tcp_listen(port) → listener_fd
 pub const SYS_TCP_CONNECT:   u64 = 519; // tcp_connect(dst_port) → conn_fd
 pub const SYS_TCP_ACCEPT:    u64 = 520; // tcp_accept(listener_fd) → conn_fd
+pub const SYS_POLL:          u64 =   7; // poll(fds_ptr, nfds, timeout_ns) → ready count
+pub const SYS_DUP:           u64 =  32; // dup(fd) → newfd
+pub const SYS_DUP2:          u64 =  33; // dup2(oldfd, newfd) → newfd
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -118,6 +121,9 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_TCP_LISTEN    => sys_tcp_listen(a0),
         SYS_TCP_CONNECT   => sys_tcp_connect(a0),
         SYS_TCP_ACCEPT    => sys_tcp_accept(a0),
+        SYS_POLL          => sys_poll(a0, a1, a2),
+        SYS_DUP           => sys_dup(a0),
+        SYS_DUP2          => sys_dup2(a0, a1),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -767,4 +773,83 @@ fn sys_sigreturn() -> u64 {
         crate::arch::x86_64::syscall::set_scratch_context(rip, rflags, rsp);
     }
     0
+}
+
+// ── M36: poll + dup/dup2 ─────────────────────────────────────────────────
+
+/// Wire format of a single entry in the user-supplied `pollfd` array.
+/// Matches the Linux ABI: { fd: i32, events: i16, revents: i16 }.
+#[repr(C)]
+struct PollFd {
+    fd:      i32,
+    events:  i16,
+    revents: i16,
+}
+
+/// poll(fds_ptr, nfds, timeout_ns) — wait for any of `nfds` fds to become ready.
+///
+/// `fds_ptr` points to an array of `PollFd` structs in kernel memory (for the
+/// selftest; real userspace would use copy_from/to_user).  Returns the count
+/// of fds with non-zero `revents`, or 0 on timeout.
+fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ns: u64) -> u64 {
+    let count = (nfds as usize).min(64);
+    let deadline = if timeout_ns == u64::MAX {
+        u64::MAX
+    } else {
+        crate::time::uptime_ns().saturating_add(timeout_ns)
+    };
+
+    loop {
+        let mut ready = 0u64;
+        // Read the pollfd array via copy_from_user; we write revents back in place.
+        for i in 0..count {
+            let entry_ptr = fds_ptr + (i * core::mem::size_of::<PollFd>()) as u64;
+            let mut entry = PollFd { fd: 0, events: 0, revents: 0 };
+            if !unsafe {
+                crate::security::copy_from_user(
+                    core::slice::from_raw_parts_mut(
+                        &mut entry as *mut PollFd as *mut u8,
+                        core::mem::size_of::<PollFd>(),
+                    ),
+                    entry_ptr,
+                )
+            } { continue; }
+
+            if entry.fd < 0 { continue; }
+            let mask = crate::epoll::fd_ready(entry.fd as u32);
+            let rev  = (mask & entry.events as u32) as i16;
+            if rev != 0 {
+                entry.revents = rev;
+                unsafe {
+                    crate::security::copy_to_user(
+                        entry_ptr,
+                        core::slice::from_raw_parts(
+                            &entry as *const PollFd as *const u8,
+                            core::mem::size_of::<PollFd>(),
+                        ),
+                    );
+                }
+                ready += 1;
+            }
+        }
+
+        if ready > 0 { return ready; }
+
+        let now = crate::time::uptime_ns();
+        if timeout_ns == 0 || now >= deadline { return 0; }
+
+        crate::sched::yield_now();
+    }
+}
+
+/// dup(fd) — duplicate fd; returns new fd.
+fn sys_dup(fd: u64) -> u64 {
+    let r = crate::vfs::dup(fd as u32);
+    if r < 0 { u64::MAX } else { r as u64 }
+}
+
+/// dup2(oldfd, newfd) — duplicate oldfd onto newfd; returns newfd.
+fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
+    let r = crate::vfs::dup2(oldfd as u32, newfd as u32);
+    if r < 0 { u64::MAX } else { r as u64 }
 }

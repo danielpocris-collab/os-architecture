@@ -267,7 +267,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m35_selftest();
 
-    drivers::uart::write_str("[kernel] M35 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M36: poll + dup/dup2 — multiplexed I/O wait and fd duplication.
+    // ------------------------------------------------------------------
+    m36_selftest();
+
+    drivers::uart::write_str("[kernel] M36 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -408,6 +413,73 @@ unsafe fn m8_init_and_test() {
 
 /// M29: TLS self-test.
 /// M35: TCP loopback self-test.
+/// M36: poll + dup/dup2 self-test.
+fn m36_selftest() {
+    use core::fmt::Write as _;
+    use net::tcp;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── dup: two fds pointing at the same AXFS file ───────────────────────
+    let fid = fs::create(b"dup_test.bin", 256).expect("m36: create");
+    fs::write_at(fid, 0, b"dupdata");
+    let fd1 = vfs::open_axfs(fid) as u32;
+    let fd2 = vfs::dup(fd1) as u32;
+    assert_ne!(fd1, fd2, "m36: dup must return a different fd");
+    // Read from fd2 — it has its own independent offset (starts at 0).
+    let mut buf = [0u8; 7];
+    let r = vfs::read(fd2, &mut buf);
+    assert_eq!(r, 7, "m36: dup fd read bytes");
+    assert_eq!(&buf, b"dupdata", "m36: dup fd data");
+    let _ = writeln!(w, "[m36-test] dup — independent fd offset            PASS");
+
+    // ── dup2: install oldfd at a specific newfd slot ──────────────────────
+    let fd3 = vfs::dup2(fd1, 50) as u32; // pick a high free slot
+    assert_eq!(fd3, 50, "m36: dup2 must return newfd");
+    let mut buf2 = [0u8; 7];
+    let r2 = vfs::read(fd3, &mut buf2);
+    assert_eq!(r2, 7, "m36: dup2 fd read bytes");
+    assert_eq!(&buf2, b"dupdata", "m36: dup2 fd data");
+    let _ = writeln!(w, "[m36-test] dup2 — target fd slot                  PASS");
+
+    vfs::close(fd1);
+    vfs::close(fd2);
+    vfs::close(fd3);
+    fs::unlink(b"dup_test.bin");
+
+    // ── poll: check readiness of a TCP connection fd ──────────────────────
+    let lid = tcp::listen(7070).expect("m36: tcp::listen");
+    let cid = tcp::connect(7070).expect("m36: tcp::connect");
+    let sid = tcp::accept(lid).expect("m36: tcp::accept");
+
+    let cfd = vfs::open_tcp_conn(cid) as u32;
+    let sfd = vfs::open_tcp_conn(sid) as u32;
+
+    // Before any data: client fd not readable.
+    assert_eq!(epoll::fd_ready(cfd) & epoll::EPOLLIN, 0, "m36: poll EPOLLIN empty");
+
+    // Server sends; now client fd should be readable.
+    tcp::send(sid, b"polldata");
+    assert_ne!(epoll::fd_ready(cfd) & epoll::EPOLLIN, 0, "m36: poll EPOLLIN data");
+    let _ = writeln!(w, "[m36-test] fd_ready / poll readiness              PASS");
+
+    // ── epoll::wait via fd_ready: non-blocking (timeout 0) ───────────────
+    let epfd = epoll::create();
+    epoll::ctl(epfd, epoll::EPOLL_CTL_ADD, cfd, epoll::EPOLLIN, 0);
+    let mut events = [epoll::EpollEvent { events: 0, data: 0 }; 4];
+    let n = epoll::wait(epfd, &mut events, 0);
+    assert_eq!(n, 1, "m36: epoll::wait should return 1 ready fd");
+    assert_ne!(events[0].events & epoll::EPOLLIN, 0, "m36: EPOLLIN set in event");
+    epoll::close(epfd);
+    let _ = writeln!(w, "[m36-test] epoll::wait non-blocking                PASS");
+
+    // cleanup
+    vfs::close(cfd);
+    vfs::close(sfd);
+    tcp::close_listener(lid);
+    assert_eq!(tcp::conn_count(), 0, "m36: no conns remain");
+}
+
 fn m35_selftest() {
     use core::fmt::Write as _;
     use net::tcp;

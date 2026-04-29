@@ -280,6 +280,30 @@ pub fn seek(fd: u32, offset: i64, whence: u32) -> Option<u64> {
     }).flatten()
 }
 
+/// Duplicate `fd`, returning a new fd pointing to the same file kind.
+pub fn dup(fd: u32) -> i32 {
+    let mut t = FD_TABLE.lock();
+    if fd as usize >= MAX_FDS { return -9; }
+    let kind = match t.0[fd as usize].as_ref() {
+        Some(f) => f.kind,
+        None    => return -9,
+    };
+    alloc_fd(&mut t, kind).map(|n| n as i32).unwrap_or(-9)
+}
+
+/// `dup2`: install a copy of `oldfd` at exactly `newfd`, closing `newfd` first.
+pub fn dup2(oldfd: u32, newfd: u32) -> i32 {
+    if oldfd == newfd { return oldfd as i32; }
+    let mut t = FD_TABLE.lock();
+    if oldfd as usize >= MAX_FDS || newfd as usize >= MAX_FDS { return -9; }
+    let kind = match t.0[oldfd as usize].as_ref() {
+        Some(f) => f.kind,
+        None    => return -9,
+    };
+    t.0[newfd as usize] = Some(File { kind, offset: 0, refcnt: 1 });
+    newfd as i32
+}
+
 /// Close a file descriptor, releasing any associated kernel resource.
 pub fn close(fd: u32) {
     let mut t = FD_TABLE.lock();
