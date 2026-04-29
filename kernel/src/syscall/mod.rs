@@ -1,50 +1,173 @@
-//! Kernel syscall dispatch table — M8.
+//! Kernel syscall dispatch table — M8/M15/M16.
 //!
-//! Numbers follow Linux x86_64 convention for familiarity:
-//!   SYS_WRITE = 1   write(fd, buf_ptr, len) → bytes written
-//!   SYS_EXIT  = 60  exit(code) → !
+//! Numbers follow Linux x86_64 convention where possible:
+//!   SYS_READ          =   0   read(fd, buf, len)
+//!   SYS_WRITE         =   1   write(fd, buf, len)
+//!   SYS_CLOSE         =   3   close(fd)
+//!   SYS_GETPID        =  39   getpid()
+//!   SYS_EXIT          =  60   exit(code)
+//!   SYS_CLOCK_GETTIME = 228   clock_gettime(clk, *timespec) — returns ns
+//!   SYS_NANOSLEEP     =  35   nanosleep(ns) — simplified (no timespec ptr)
+//!   SYS_CHAN_CREATE   = 500   chan_create()
+//!   SYS_CHAN_SEND     = 501   chan_send(handle, buf_ptr, len)
+//!   SYS_CHAN_RECV     = 502   chan_recv(handle, buf_ptr, len)
+//!   SYS_HANDLE_CLOSE  = 503   handle_close(handle)
+//!   SYS_PROC_WAIT     = 504   proc_wait(pid)
+//!   SYS_PROC_KILL     = 505   proc_kill(pid, sig)
 
-use core::fmt::Write as _;
+use crate::handle::{self, Handle, KernelObject};
+use crate::ipc::{self, Message};
 
 // ── Syscall numbers ───────────────────────────────────────────────────────
 
-pub const SYS_WRITE: u64 = 1;
-pub const SYS_EXIT:  u64 = 60;
+pub const SYS_READ:         u64 = 0;
+pub const SYS_WRITE:        u64 = 1;
+pub const SYS_CLOSE:        u64 = 3;
+pub const SYS_GETPID:       u64 = 39;
+pub const SYS_NANOSLEEP:    u64 = 35;
+pub const SYS_EXIT:         u64 = 60;
+pub const SYS_CLOCK_GETTIME:u64 = 228;
+pub const SYS_CHAN_CREATE:  u64 = 500;
+pub const SYS_CHAN_SEND:    u64 = 501;
+pub const SYS_CHAN_RECV:    u64 = 502;
+pub const SYS_HANDLE_CLOSE: u64 = 503;
+pub const SYS_PROC_WAIT:    u64 = 504;
+pub const SYS_PROC_KILL:    u64 = 505;
 
 // ── Dispatch ──────────────────────────────────────────────────────────────
 
 /// Called from the assembly SYSCALL entry stub.
-///
-/// `a0..a2` carry the first three arguments (rdi, rsi, rdx from the stub
-/// after it shuffles registers for the C call).
+/// Arguments: nr=syscall number, a0..a2 = first three user arguments.
 #[unsafe(no_mangle)]
 pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     match nr {
-        SYS_WRITE => sys_write(a0, a1, a2),
-        SYS_EXIT  => sys_exit(a0),
-        _         => u64::MAX, // -ENOSYS
+        SYS_READ          => sys_read(a0, a1, a2),
+        SYS_WRITE         => sys_write(a0, a1, a2),
+        SYS_CLOSE         => sys_close(a0),
+        SYS_GETPID        => sys_getpid(),
+        SYS_NANOSLEEP     => sys_nanosleep(a0),
+        SYS_EXIT          => sys_exit(a0),
+        SYS_CLOCK_GETTIME => sys_clock_gettime(),
+        SYS_CHAN_CREATE   => sys_chan_create(),
+        SYS_CHAN_SEND     => sys_chan_send(a0, a1, a2),
+        SYS_CHAN_RECV     => sys_chan_recv(a0, a1, a2),
+        SYS_HANDLE_CLOSE  => sys_handle_close(a0),
+        SYS_PROC_WAIT     => sys_proc_wait(a0),
+        SYS_PROC_KILL     => sys_proc_kill(a0, a1),
+        _                 => u64::MAX, // -ENOSYS
     }
+}
+
+// ── Helper: current pid ───────────────────────────────────────────────────
+// In M15 we derive pid from the current task id (task_id == pid for
+// tasks created via process::create).  A proper per-task pid field
+// would come with a full process struct in a later milestone.
+
+fn current_pid() -> u32 {
+    crate::sched::current_id() as u32
 }
 
 // ── Implementations ───────────────────────────────────────────────────────
 
+fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
+    let buf = unsafe {
+        core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len as usize)
+    };
+    let n = crate::vfs::read(fd as u32, buf);
+    n as u64
+}
+
 fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
-    // Only fd=1 (stdout) supported; treat as UART.
-    if fd != 1 { return u64::MAX; }
-    // SAFETY: user passed buf_ptr/len; in this M8 test the "user" is kernel
-    // code we placed there ourselves, so the pointer is valid.
+    if fd == 1 || fd == 2 {
+        // Fast path: UART without going through VFS fd table.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(buf_ptr as *const u8, len as usize)
+        };
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            crate::drivers::uart::write_str(s);
+        }
+        return len;
+    }
     let bytes = unsafe {
         core::slice::from_raw_parts(buf_ptr as *const u8, len as usize)
     };
-    if let Ok(s) = core::str::from_utf8(bytes) {
-        crate::drivers::uart::write_str(s);
-    }
-    len
+    crate::vfs::write(fd as u32, bytes) as u64
+}
+
+fn sys_close(fd: u64) -> u64 {
+    crate::vfs::close(fd as u32);
+    0
+}
+
+fn sys_getpid() -> u64 {
+    current_pid() as u64
+}
+
+fn sys_nanosleep(ns: u64) -> u64 {
+    crate::time::sleep::sleep_ns(ns);
+    0
 }
 
 fn sys_exit(code: u64) -> ! {
-    let mut w = crate::drivers::uart::Writer;
-    let _ = writeln!(w, "[syscall] exit({code})");
-    // In M8 the "user task" exits via the scheduler.
+    let pid = current_pid();
+    crate::process::exit(pid, code as i32);
     crate::sched::exit();
+}
+
+fn sys_clock_gettime() -> u64 {
+    crate::time::uptime_ns()
+}
+
+fn sys_chan_create() -> u64 {
+    let pid = current_pid();
+    let Some(chan) = ipc::create() else { return u64::MAX };
+    let Some(h) = handle::alloc(pid, KernelObject::Chan(chan)) else {
+        ipc::destroy(chan);
+        return u64::MAX;
+    };
+    h.0 as u64
+}
+
+fn sys_chan_send(raw_handle: u64, buf_ptr: u64, len: u64) -> u64 {
+    let pid = current_pid();
+    let h = Handle(raw_handle as u32);
+    let chan = match handle::get(pid, h) {
+        Some(KernelObject::Chan(c)) => c,
+        _ => return u64::MAX,
+    };
+    let len = len.min(64) as usize;
+    let mut msg = Message::ZERO;
+    unsafe { core::ptr::copy_nonoverlapping(buf_ptr as *const u8, msg.data.as_mut_ptr(), len) };
+    if ipc::send(chan, msg) { len as u64 } else { u64::MAX }
+}
+
+fn sys_chan_recv(raw_handle: u64, buf_ptr: u64, len: u64) -> u64 {
+    let pid = current_pid();
+    let h = Handle(raw_handle as u32);
+    let chan = match handle::get(pid, h) {
+        Some(KernelObject::Chan(c)) => c,
+        _ => return u64::MAX,
+    };
+    let msg = match ipc::recv(chan) {
+        Some(m) => m,
+        None    => return u64::MAX,
+    };
+    let copy_len = (len as usize).min(64);
+    unsafe { core::ptr::copy_nonoverlapping(msg.data.as_ptr(), buf_ptr as *mut u8, copy_len) };
+    copy_len as u64
+}
+
+fn sys_handle_close(raw_handle: u64) -> u64 {
+    let pid = current_pid();
+    handle::close(pid, Handle(raw_handle as u32));
+    0
+}
+
+fn sys_proc_wait(pid: u64) -> u64 {
+    crate::process::wait(pid as u32) as u64
+}
+
+fn sys_proc_kill(pid: u64, sig: u64) -> u64 {
+    crate::process::kill(pid as u32, sig as u8);
+    0
 }

@@ -315,8 +315,9 @@ pub extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
 fn dispatch_irq(irq: u8) {
     match irq {
         0 => {
-            crate::time::tick();        // advance monotonic clock
-            crate::sched::timer_tick(); // preemptive quantum accounting
+            crate::time::tick();              // advance monotonic clock
+            crate::time::sleep::tick_wakeups(); // wake expired sleepers
+            crate::sched::timer_tick();       // preemptive quantum accounting
         }
         _ => {}
     }

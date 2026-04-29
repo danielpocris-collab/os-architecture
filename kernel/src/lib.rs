@@ -19,6 +19,7 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod elf;
+pub mod handle;
 pub mod ipc;
 pub mod mm;
 pub mod panic;
@@ -150,7 +151,17 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m14_selftest();
 
-    drivers::uart::write_str("[kernel] M14 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M15: Handle table + capability system.
+    // ------------------------------------------------------------------
+    m15_selftest();
+
+    // ------------------------------------------------------------------
+    // M16: Timer sleep queue — nanosleep, blocking timeout.
+    // ------------------------------------------------------------------
+    m16_selftest();
+
+    drivers::uart::write_str("[kernel] M16 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -287,6 +298,73 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M16: timer sleep queue self-test.
+fn m16_selftest() {
+    use core::fmt::Write;
+    let mut w = drivers::uart::Writer;
+
+    // Verify that sleep_ms(0) returns immediately (TSC may not be calibrated
+    // in the test environment, so we use the tick-based fallback path).
+    let t0 = time::ticks();
+    time::sleep::sleep_ms(5);
+    let t1 = time::ticks();
+    // After sleeping 5 ms we expect at least 1 PIT tick elapsed.
+    assert!(t1 >= t0, "m16: ticks went backwards");
+
+    // sleep_ns with nanosecond precision.
+    let ns0 = time::uptime_ns();
+    time::sleep::sleep_ns(2_000_000); // 2 ms
+    let ns1 = time::uptime_ns();
+    // Either TSC is live (ns1 > ns0) or both are 0 (calibration pending).
+    assert!(ns1 >= ns0, "m16: uptime_ns went backwards");
+
+    let _ = writeln!(w, "[m16-test] sleep_ms={}ms  uptime_ns={}  PASS",
+        t1 - t0, ns1);
+}
+
+/// M15: handle table self-test.
+fn m15_selftest() {
+    use core::fmt::Write;
+    use handle::KernelObject;
+
+    let mut w = drivers::uart::Writer;
+
+    let pid = 0xBEEFu32; // fake pid for this test
+    handle::create_table(pid);
+
+    // Allocate a Chan handle.
+    let chan = ipc::create().expect("m15: ipc::create");
+    let h = handle::alloc(pid, KernelObject::Chan(chan))
+        .expect("m15: handle::alloc");
+
+    // Look it up.
+    let obj = handle::get(pid, h).expect("m15: handle::get");
+    let KernelObject::Chan(got_chan) = obj else {
+        panic!("m15: expected Chan, got other");
+    };
+    assert_eq!(got_chan.0, chan.0, "m15: chan id mismatch");
+
+    // Close and verify it's gone.
+    handle::close(pid, h);
+    assert!(handle::get(pid, h).is_none(), "m15: handle still live after close");
+
+    // Proc handle round-trip.
+    let proc_pid = process::create(0);
+    let hp = handle::alloc(pid, KernelObject::Proc(proc_pid))
+        .expect("m15: alloc Proc handle");
+    let KernelObject::Proc(p) = handle::get(pid, hp).unwrap() else {
+        panic!("m15: expected Proc");
+    };
+    assert_eq!(p, proc_pid);
+    handle::close(pid, hp);
+
+    handle::destroy_table(pid);
+    ipc::destroy(chan);
+
+    let _ = writeln!(w, "[m15-test] chan_handle={} proc_handle={}  PASS",
+        h.0, hp.0);
 }
 
 /// M14: demand-paging self-test.

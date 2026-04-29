@@ -1,4 +1,4 @@
-//! Kernel time subsystem — M6 scope.
+//! Kernel time subsystem — M6/M16 scope.
 //!
 //! Provides:
 //!   • `tick()`        — called by IRQ0 (PIT) every 1 ms
@@ -6,6 +6,9 @@
 //!   • `rdtsc()`       — raw TSC value
 //!   • `tsc_hz()`      — TSC frequency in Hz (calibrated vs PIT)
 //!   • `uptime_ns()`   — nanoseconds since boot (TSC-based after calibration)
+//!   • `sleep::sleep_ns/sleep_ms` — blocking task sleep (M16)
+
+pub mod sleep;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
