@@ -182,7 +182,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m20_selftest();
 
-    drivers::uart::write_str("[kernel] M20 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M21: fork() / exec() — address space cloning and replacement.
+    // ------------------------------------------------------------------
+    m21_selftest();
+
+    drivers::uart::write_str("[kernel] M21 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -319,6 +324,57 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M21: fork/exec self-test.
+fn m21_selftest() {
+    use core::fmt::Write;
+    use mm::vmm::aspace::AddressSpace;
+    use mm::types::{MapFlags, Prot, VirtAddr, PAGE_SIZE};
+
+    let mut w = drivers::uart::Writer;
+
+    // ── fork: clone an address space with a pre-faulted anonymous page ────
+    let mut parent = AddressSpace::new().expect("m21: parent aspace");
+    let va = VirtAddr::new(0x0010_0000);
+    parent.mmap_anon(va, PAGE_SIZE, Prot::RW, MapFlags::USER);
+    assert!(parent.fault_in(va), "m21: fault_in parent page");
+
+    // Write a sentinel into the parent page via kernel mapping.
+    let pa = unsafe { mm::vmm::pgtable::translate(parent.pml4_phys(), va) }
+        .expect("m21: parent page not mapped");
+    let virt_ptr = (pa.0 + KERNEL_VBASE) as *mut u64;
+    unsafe { virt_ptr.write_volatile(0xDEAD_FEED_u64) };
+
+    let child = parent.fork().expect("m21: fork failed");
+
+    // Child should have its own copy of the page with the same contents.
+    let child_pa = unsafe { mm::vmm::pgtable::translate(child.pml4_phys(), va) }
+        .expect("m21: child page not mapped");
+    assert_ne!(child_pa.0, pa.0, "m21: child and parent share the same physical page");
+
+    let child_virt = (child_pa.0 + KERNEL_VBASE) as *const u64;
+    let child_val  = unsafe { child_virt.read_volatile() };
+    assert_eq!(child_val, 0xDEAD_FEED_u64, "m21: child page data mismatch");
+
+    // ── exec (stub): create new aspace and replace the active one ─────────
+    // We don't have a user ELF at hand, so we test the aspace-swap path via
+    // the public function without actually loading ELF bytes.
+    unsafe { mm::vmm::set_active_aspace(Some(&mut parent as *mut _)) };
+    // After exec-like swap, the new aspace should become active.
+    let new_aspace = AddressSpace::new().expect("m21: exec new aspace");
+    let new_raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(new_aspace));
+    unsafe { mm::vmm::set_active_aspace(Some(new_raw)) };
+    // Verify the active aspace pointer changed.
+    let active = unsafe { *mm::vmm::active_aspace() };
+    assert_eq!(active, Some(new_raw), "m21: active aspace not updated");
+    // Clean up.
+    unsafe { mm::vmm::set_active_aspace(None) };
+    let _ = unsafe { alloc::boxed::Box::from_raw(new_raw) };
+
+    let _ = writeln!(w,
+        "[m21-test] fork: parent_pa={:#x} child_pa={:#x}  PASS",
+        pa.0, child_pa.0);
 }
 
 /// M20: slab allocator self-test.

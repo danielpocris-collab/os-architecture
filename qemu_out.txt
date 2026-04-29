@@ -1,0 +1,10 @@
+
+===============================================
+ AXON kernel — codename: AXON
+ milestone: M2 (PMM / buddy allocator)
+ arch: x86_64  build: 0.0.1
+===============================================
+[pmm] init done: 61407 pages free (239 MiB)
+[pmm-test] alloc_pages(0) -> phys=0xffde000
+[pmm-test] PASS
+[kernel] M2 complete — halting.

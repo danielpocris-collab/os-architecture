@@ -1,14 +1,11 @@
-//! Core physical-memory types.
+//! PMM-specific types.
+//!
+//! `PhysAddr` and `PAGE_SIZE` are re-exported from `mm::types` for
+//! backwards-compatibility; all new code should import from `mm::types`.
 
-/// A physical address (machine address, not virtual).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(transparent)]
-pub struct PhysAddr(pub usize);
+pub use crate::mm::types::{PhysAddr, PAGE_SIZE};
 
-/// 4 KiB page size — only page size supported in PMM layer.
-pub const PAGE_SIZE: usize = 4096;
-
-/// Allocation flags (placeholder; extended in later milestones).
+/// Allocation flags for PMM.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AllocFlags {
     /// Zero the allocated pages before returning.
@@ -18,6 +15,6 @@ pub struct AllocFlags {
 /// A handle to an allocated physical page block (order, base).
 #[derive(Debug)]
 pub struct PageHandle {
-    pub phys: PhysAddr,
+    pub phys:  PhysAddr,
     pub order: u8,
 }

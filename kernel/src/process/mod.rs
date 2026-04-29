@@ -1,4 +1,4 @@
-//! Process lifecycle — M13.
+//! Process lifecycle — M13/M21.
 //!
 //! Tracks per-process state: pid, parent, exit code, signal mask.
 //! The global process table is a `spin::Mutex<Vec<Proc>>`.
@@ -141,4 +141,17 @@ pub fn state(pid: u32) -> Option<ProcState> {
 /// Number of live processes.
 pub fn count() -> usize {
     PROCS.lock().len()
+}
+
+/// Create a child process entry that is a clone of `parent_pid`.
+/// Returns the new child PID, or 0 if the parent is not found.
+pub fn fork(parent_pid: u32) -> u32 {
+    let ppid = {
+        let procs = PROCS.lock();
+        match procs.iter().find(|p| p.pid == parent_pid) {
+            Some(p) => p.pid,
+            None    => return 0,
+        }
+    };
+    create(ppid)
 }

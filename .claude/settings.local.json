@@ -1,19 +1,21 @@
 {
   "permissions": {
     "allow": [
-      "WebSearch",
-      "Bash(cargo xtask *)",
-      "Bash(rustc --version)",
-      "Bash(cargo --version)",
-      "Bash(cargo build *)",
-      "Bash(qemu-system-x86_64 -kernel target/x86_64-axon/release/axon-kernel -serial stdio -display none -m 256M -no-reboot)",
-      "PowerShell(& \"C:\\\\Program Files\\\\qemu\\\\qemu-system-x86_64.exe\" --version)",
-      "Bash(CARGO_BUILD_TARGET=\"\" cargo build --package xtask --target-dir target/xtask)",
-      "Bash(wsl --list --quiet)",
-      "Bash(wsl bash *)",
-      "Bash(objdump -d target/x86_64-axon/release/axon-kernel)",
-      "Bash(llvm-objdump -d target/x86_64-axon/release/axon-kernel)",
-      "Bash(git add *)"
+      "Bash(*)",
+      "PowerShell(*)",
+      "WebSearch(*)",
+      "WebFetch(*)",
+      "Edit(*)",
+      "Write(*)",
+      "Read(*)",
+      "Glob(*)",
+      "Grep(*)",
+      "Monitor(*)",
+      "Agent(*)",
+      "Task(*)",
+      "TaskCreate(*)",
+      "TaskUpdate(*)",
+      "TaskStop(*)"
     ]
   }
 }

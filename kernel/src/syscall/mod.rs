@@ -1,4 +1,4 @@
-//! Kernel syscall dispatch table — M8/M15/M16/M17/M18/M19.
+//! Kernel syscall dispatch table — M8/M15/M16/M17/M18/M19/M21.
 //!
 //! Numbers follow Linux x86_64 convention where possible:
 //!   SYS_READ          =   0   read(fd, buf, len)
@@ -41,6 +41,8 @@ pub const SYS_CHAN_RECV:     u64 = 502;
 pub const SYS_HANDLE_CLOSE:  u64 = 503;
 pub const SYS_PROC_WAIT:     u64 = 504;
 pub const SYS_PROC_KILL:     u64 = 505;
+pub const SYS_FORK:          u64 = 57;  // Linux clone-like: fork active aspace
+pub const SYS_EXEC:          u64 = 59;  // exec(elf_ptr, elf_len)
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -70,6 +72,8 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_HANDLE_CLOSE  => sys_handle_close(a0),
         SYS_PROC_WAIT     => sys_proc_wait(a0),
         SYS_PROC_KILL     => sys_proc_kill(a0, a1),
+        SYS_FORK          => sys_fork(),
+        SYS_EXEC          => sys_exec(a0, a1),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -263,8 +267,108 @@ fn sys_mmap(addr: u64, len: u64, prot_bits: u64) -> u64 {
 }
 
 fn sys_munmap(addr: u64, _len: u64) -> u64 {
-    // M19: VMAs are not yet removed individually (full teardown in M20+).
-    // Return success so user code doesn't fault.
+    // VMAs are not yet removed individually (full teardown on process exit).
     let _ = addr;
     0
+}
+
+// ── M21: fork / exec ──────────────────────────────────────────────────────
+
+/// Shared slot used to pass the forked aspace pointer to the child task fn.
+/// Protected by spawn serialization (single-CPU kernel).
+static FORK_CHILD_ASPACE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static FORK_CHILD_PID: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+fn fork_child_entry() {
+    use crate::mm::vmm::set_active_aspace;
+    use core::sync::atomic::Ordering;
+
+    let raw = FORK_CHILD_ASPACE.load(Ordering::Acquire)
+        as *mut crate::mm::vmm::aspace::AddressSpace;
+    let child_pid = FORK_CHILD_PID.load(Ordering::Acquire);
+
+    if !raw.is_null() {
+        unsafe { set_active_aspace(Some(raw)) };
+    }
+
+    crate::process::exit(child_pid, 0);
+
+    if !raw.is_null() {
+        unsafe { set_active_aspace(None) };
+        let _ = unsafe { alloc::boxed::Box::from_raw(raw) };
+    }
+}
+
+/// Fork: clone the active address space and create a child process.
+/// Returns the child PID to the parent, 0 to the child (conceptually).
+pub fn sys_fork_pub() -> u64 { sys_fork() }
+
+fn sys_fork() -> u64 {
+    use crate::mm::vmm::active_aspace;
+    use crate::mm::types::PhysAddr;
+    use core::sync::atomic::Ordering;
+
+    let pid = current_pid();
+
+    let asp_ptr = unsafe { *active_aspace() };
+    let child_aspace = match asp_ptr {
+        None => None,
+        Some(ptr) => {
+            let parent = unsafe { &*ptr };
+            parent.fork().map(alloc::boxed::Box::new)
+        }
+    };
+
+    let child_pid = crate::process::fork(pid);
+    if child_pid == 0 { return u64::MAX; }
+
+    if let Some(aspace) = child_aspace {
+        let pml4 = aspace.pml4_phys();
+        let raw  = alloc::boxed::Box::into_raw(aspace);
+
+        FORK_CHILD_ASPACE.store(raw as usize, Ordering::Release);
+        FORK_CHILD_PID.store(child_pid, Ordering::Release);
+
+        crate::sched::spawn_with_aspace("fork_child", fork_child_entry, PhysAddr(pml4.0));
+
+        // Clear after spawn so the slot is free.
+        FORK_CHILD_ASPACE.store(0, Ordering::Release);
+        FORK_CHILD_PID.store(0, Ordering::Release);
+    }
+
+    child_pid as u64
+}
+
+fn sys_exec(elf_ptr: u64, elf_len: u64) -> u64 {
+    use crate::mm::vmm::{active_aspace, set_active_aspace};
+    use crate::mm::vmm::aspace::AddressSpace;
+
+    let pid = current_pid();
+
+    let mut new_aspace = match AddressSpace::new() {
+        Some(a) => a,
+        None    => return u64::MAX,
+    };
+
+    let elf_bytes = unsafe {
+        core::slice::from_raw_parts(elf_ptr as *const u8, elf_len as usize)
+    };
+
+    let loaded = match unsafe { crate::elf::load(elf_bytes, &mut new_aspace) } {
+        Ok(e)  => e,
+        Err(_) => return u64::MAX,
+    };
+
+    let old_ptr = unsafe { *active_aspace() };
+    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(new_aspace));
+    unsafe { set_active_aspace(Some(raw)) };
+
+    if let Some(ptr) = old_ptr {
+        let _ = unsafe { alloc::boxed::Box::from_raw(ptr) };
+    }
+
+    let _ = pid;
+    loaded.entry as u64
 }

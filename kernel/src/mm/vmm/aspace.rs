@@ -1,4 +1,4 @@
-//! Per-process address space — M9/M14.
+//! Per-process address space — M9/M14/M21.
 //!
 //! Each `AddressSpace` owns a PML4 and a list of VMAs (virtual memory areas).
 //! VMAs describe mapped regions; pages within them are allocated on demand
@@ -145,6 +145,54 @@ impl AddressSpace {
         }
         unsafe { flush_page(page_va) };
         true
+    }
+
+    // ── Fork (eager copy) ─────────────────────────────────────────────────
+
+    /// Create a child address space as a full copy of this one (eager CoW).
+    ///
+    /// Every anonymous VMA is copied page-by-page; static VMAs share the same
+    /// physical pages (read-only ELF segments — safe since they are immutable).
+    /// The kernel PML4 entries are copied from the current kernel PML4.
+    ///
+    /// Returns `None` if PMM is exhausted.
+    pub fn fork(&self) -> Option<AddressSpace> {
+        let mut child = AddressSpace::new()?;
+
+        // Duplicate VMAs.
+        child.vmas = self.vmas.clone();
+
+        // For each VMA, re-map all already-faulted pages into the child.
+        // We iterate the parent's owned pages and identify which VMA each
+        // belongs to, then copy the physical contents into a new page.
+        for vma in &self.vmas {
+            let mut va = vma.start;
+            while va < vma.end {
+                // Check if this page is mapped in the parent.
+                let pa = unsafe { crate::mm::vmm::pgtable::translate(self.pml4, va) };
+                if let Some(src_phys) = pa {
+                    // Allocate a new page for the child.
+                    let dst_handle = pmm::alloc_pages(0, AllocFlags { zero: false })?;
+                    let dst_phys = dst_handle.phys;
+
+                    // Copy contents via kernel higher-half mapping.
+                    let src_virt = (src_phys.0 + KERNEL_VBASE) as *const u8;
+                    let dst_virt = (dst_phys.0 + KERNEL_VBASE) as *mut u8;
+                    // SAFETY: both pages are mapped in the kernel higher half.
+                    unsafe { core::ptr::copy_nonoverlapping(src_virt, dst_virt, PAGE_SIZE) };
+
+                    // Map into child.
+                    if unsafe { map_page(child.pml4, va, PhysAddr(dst_phys.0), vma.prot, vma.flags) }.is_none() {
+                        return None;
+                    }
+                    unsafe { flush_page(va) };
+                    child.pages.push(dst_handle);
+                }
+                va = VirtAddr::new(va.0 + PAGE_SIZE);
+            }
+        }
+
+        Some(child)
     }
 
     // ── CR3 control ───────────────────────────────────────────────────────
