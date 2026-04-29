@@ -56,6 +56,8 @@ pub const SYS_SIGRETURN:     u64 =  15; // sigreturn() — restore context from 
 pub const SYS_FS_OPEN:       u64 = 511; // fs_open(name_ptr, name_len, flags) → fd
 pub const SYS_FS_UNLINK:     u64 = 513; // fs_unlink(name_ptr, name_len)
 pub const SYS_FSTAT:         u64 =   5; // fstat(fd) → file size in bytes
+pub const SYS_LSEEK:         u64 =   8; // lseek(fd, offset_i64, whence) → new offset
+pub const SYS_FTRUNCATE:     u64 =  77; // ftruncate(fd, len)
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -100,6 +102,8 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_FS_OPEN       => sys_fs_open(a0, a1, a2),
         SYS_FS_UNLINK     => sys_fs_unlink(a0, a1),
         SYS_FSTAT         => sys_fstat(a0),
+        SYS_LSEEK         => sys_lseek(a0, a1, a2),
+        SYS_FTRUNCATE     => sys_ftruncate(a0, a1),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -582,6 +586,37 @@ fn sys_fstat(fd: u64) -> u64 {
                 Some(sz) => sz as u64,
                 None     => u64::MAX,
             }
+        }
+        _ => u64::MAX,
+    }
+}
+
+// ── M33: lseek + ftruncate ────────────────────────────────────────────────
+
+/// lseek(fd, offset, whence) — reposition an AXFS fd's read/write pointer.
+///
+/// `offset` is passed as a raw u64 but interpreted as i64 (two's complement)
+/// to allow negative seeks with SEEK_CUR / SEEK_END.
+/// Returns the new absolute offset, or `u64::MAX` on error.
+fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
+    let off_signed = offset as i64;
+    match crate::vfs::seek(fd as u32, off_signed, whence as u32) {
+        Some(new) => new,
+        None      => u64::MAX,
+    }
+}
+
+/// ftruncate(fd, len) — set the logical EOF of an AXFS file.
+///
+/// Returns 0 on success, `u64::MAX` on error.
+fn sys_ftruncate(fd: u64, len: u64) -> u64 {
+    let kind = match crate::vfs::get_kind(fd as u32) {
+        Some(k) => k,
+        None    => return u64::MAX,
+    };
+    match kind {
+        crate::vfs::FileKind::Axfs(id) => {
+            if crate::fs::truncate(id, len as usize) { 0 } else { u64::MAX }
         }
         _ => u64::MAX,
     }

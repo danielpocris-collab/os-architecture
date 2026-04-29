@@ -87,6 +87,11 @@ pub fn create(size: usize) -> Option<VmoId> {
     Some(id)
 }
 
+/// Return the allocated capacity (in bytes) of VMO `id`.
+pub fn capacity(id: VmoId) -> usize {
+    VMOS.lock().iter().find(|v| v.id == id).map_or(0, |v| v.size)
+}
+
 /// Increment the reference count of a VMO.
 pub fn retain(id: VmoId) {
     let mut vmos = VMOS.lock();

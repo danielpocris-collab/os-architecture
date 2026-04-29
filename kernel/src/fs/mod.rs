@@ -138,6 +138,23 @@ pub fn unlink(name: &[u8]) -> bool {
     }
 }
 
+/// Resize file `id` to exactly `len` bytes.
+///
+/// - Shrink: moves the logical EOF down; data beyond `len` becomes unreachable.
+/// - Grow: advances EOF up to `len`; the VMO backing store was zero-initialised
+///   at creation so the extended region already reads as zero.
+///
+/// Returns `false` if the file does not exist or `len` exceeds the VMO capacity.
+pub fn truncate(id: FileId, len: usize) -> bool {
+    let mut table = TABLE.lock();
+    let Some(e) = table.iter_mut().find(|e| e.id == id) else { return false };
+    // Check against the VMO capacity (file was created with a fixed capacity).
+    let capacity = vmo::capacity(e.vmo);
+    if len > capacity { return false; }
+    e.size = len;
+    true
+}
+
 /// Number of live files.
 pub fn count() -> usize {
     TABLE.lock().len()

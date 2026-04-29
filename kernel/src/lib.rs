@@ -252,7 +252,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m32_selftest();
 
-    drivers::uart::write_str("[kernel] M32 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M33: lseek + ftruncate — random-access positioning and resizing.
+    // ------------------------------------------------------------------
+    m33_selftest();
+
+    drivers::uart::write_str("[kernel] M33 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -392,6 +397,67 @@ unsafe fn m8_init_and_test() {
 }
 
 /// M29: TLS self-test.
+/// M33: lseek + ftruncate self-test.
+fn m33_selftest() {
+    use core::fmt::Write as _;
+
+    let mut w = drivers::uart::Writer;
+
+    let fid = fs::create(b"seek_test.bin", 4096).expect("m33: create");
+    let fd  = vfs::open_axfs(fid) as u32;
+
+    // ── Write three distinct 4-byte records ───────────────────────────────
+    assert_eq!(vfs::write(fd, b"AAAA"), 4, "m33: write A");
+    assert_eq!(vfs::write(fd, b"BBBB"), 4, "m33: write B");
+    assert_eq!(vfs::write(fd, b"CCCC"), 4, "m33: write C");
+    // fd offset is now 12.
+
+    // ── SEEK_SET: jump to record B (offset 4) and read it ─────────────────
+    let pos = vfs::seek(fd, 4, vfs::SEEK_SET).expect("m33: seek SEEK_SET");
+    assert_eq!(pos, 4, "m33: SEEK_SET → 4");
+    let mut buf = [0u8; 4];
+    assert_eq!(vfs::read(fd, &mut buf), 4, "m33: read after SEEK_SET");
+    assert_eq!(&buf, b"BBBB", "m33: SEEK_SET data");
+    let _ = writeln!(w, "[m33-test] SEEK_SET + read                        PASS");
+
+    // ── SEEK_CUR: move back 4 bytes from current position (8) → 4 ────────
+    let pos2 = vfs::seek(fd, -4, vfs::SEEK_CUR).expect("m33: seek SEEK_CUR");
+    assert_eq!(pos2, 4, "m33: SEEK_CUR → 4");
+    let _ = writeln!(w, "[m33-test] SEEK_CUR negative                      PASS");
+
+    // ── SEEK_END: position relative to EOF (12) ───────────────────────────
+    let pos3 = vfs::seek(fd, -4, vfs::SEEK_END).expect("m33: seek SEEK_END");
+    assert_eq!(pos3, 8, "m33: SEEK_END -4 → 8");
+    let mut buf2 = [0u8; 4];
+    assert_eq!(vfs::read(fd, &mut buf2), 4, "m33: read CCCC");
+    assert_eq!(&buf2, b"CCCC", "m33: SEEK_END data");
+    let _ = writeln!(w, "[m33-test] SEEK_END + read                        PASS");
+
+    // ── ftruncate: shrink to 8 bytes (drop record C) ─────────────────────
+    assert!(fs::truncate(fid, 8), "m33: truncate to 8");
+    assert_eq!(fs::file_size(fid), Some(8), "m33: size after truncate");
+    // Read past new EOF returns 0.
+    let pos4 = vfs::seek(fd, 8, vfs::SEEK_SET).unwrap();
+    assert_eq!(pos4, 8);
+    assert_eq!(vfs::read(fd, &mut buf), 0, "m33: read past EOF = 0");
+    let _ = writeln!(w, "[m33-test] ftruncate shrink + EOF read            PASS");
+
+    // ── ftruncate: grow (zero-extend) to 16 bytes ────────────────────────
+    assert!(fs::truncate(fid, 16), "m33: truncate grow to 16");
+    assert_eq!(fs::file_size(fid), Some(16), "m33: size after grow");
+    // New bytes [8..16] should read as zero (VMO pages were zero-initialised).
+    let pos5 = vfs::seek(fd, 8, vfs::SEEK_SET).unwrap();
+    assert_eq!(pos5, 8);
+    let mut zero_buf = [0xFFu8; 8];
+    let n = vfs::read(fd, &mut zero_buf);
+    assert_eq!(n, 8, "m33: read extended region bytes");
+    assert_eq!(zero_buf, [0u8; 8], "m33: extended region is zero");
+    let _ = writeln!(w, "[m33-test] ftruncate grow + zero region           PASS");
+
+    vfs::close(fd);
+    fs::unlink(b"seek_test.bin");
+}
+
 /// M32: VFS-AXFS bridge self-test.
 fn m32_selftest() {
     use core::fmt::Write as _;

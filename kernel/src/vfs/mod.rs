@@ -191,6 +191,32 @@ pub fn try_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
     }).flatten()
 }
 
+/// `whence` values for `seek`.
+pub const SEEK_SET: u32 = 0; // offset from file start
+pub const SEEK_CUR: u32 = 1; // offset relative to current position
+pub const SEEK_END: u32 = 2; // offset relative to EOF
+
+/// Reposition the read/write offset of an AXFS fd.
+///
+/// Returns the new absolute offset, or `None` on error (non-Axfs fd, bad whence,
+/// or resulting offset would be negative).
+pub fn seek(fd: u32, offset: i64, whence: u32) -> Option<u64> {
+    with_fd(fd, |file| {
+        let FileKind::Axfs(id) = file.kind else { return None };
+        let eof = crate::fs::file_size(id).unwrap_or(0) as i64;
+        let base: i64 = match whence {
+            SEEK_SET => 0,
+            SEEK_CUR => file.offset as i64,
+            SEEK_END => eof,
+            _        => return None,
+        };
+        let new_off = base.checked_add(offset)?;
+        if new_off < 0 { return None; }
+        file.offset = new_off as usize;
+        Some(new_off as u64)
+    }).flatten()
+}
+
 /// Close a file descriptor.
 pub fn close(fd: u32) {
     let mut t = FD_TABLE.lock();
