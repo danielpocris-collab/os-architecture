@@ -20,6 +20,7 @@ pub mod boot;
 pub mod drivers;
 pub mod elf;
 pub mod epoll;
+pub mod fs;
 pub mod futex;
 pub mod handle;
 pub mod ipc;
@@ -215,7 +216,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m26_selftest();
 
-    drivers::uart::write_str("[kernel] M26 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M27: In-memory filesystem (AXFS) — named VMO-backed files.
+    // ------------------------------------------------------------------
+    m27_selftest();
+
+    drivers::uart::write_str("[kernel] M27 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -352,6 +358,52 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M27: in-memory filesystem self-test.
+fn m27_selftest() {
+    use core::fmt::Write as _;
+
+    let mut w = drivers::uart::Writer;
+
+    // Create a file, write, read back.
+    let fid = fs::create(b"hello.txt", mm::types::PAGE_SIZE)
+        .expect("m27: create");
+    assert_eq!(fs::count(), 1, "m27: count after create");
+
+    let written = fs::write_at(fid, 0, b"Hello, AXFS!");
+    assert_eq!(written, 12, "m27: write_at returned {written}");
+    assert_eq!(fs::file_size(fid), Some(12), "m27: file_size");
+
+    let mut buf = [0u8; 12];
+    let read = fs::read_at(fid, 0, &mut buf);
+    assert_eq!(read, 12, "m27: read_at returned {read}");
+    assert_eq!(&buf, b"Hello, AXFS!", "m27: data mismatch");
+
+    // Partial read beyond EOF.
+    let mut big = [0u8; 100];
+    let partial = fs::read_at(fid, 6, &mut big);
+    assert_eq!(partial, 6, "m27: partial read");
+    assert_eq!(&big[..6], b", AXFS", "m27: partial data mismatch");
+
+    // Lookup by name.
+    assert_eq!(fs::lookup(b"hello.txt"), Some(fid), "m27: lookup");
+    assert_eq!(fs::lookup(b"nope.txt"),  None,       "m27: lookup missing");
+
+    // Create a second file.
+    let _fid2 = fs::create(b"data.bin", mm::types::PAGE_SIZE).expect("m27: create2");
+    assert_eq!(fs::count(), 2, "m27: count after second create");
+
+    // Duplicate name must fail.
+    assert!(fs::create(b"hello.txt", 1024).is_none(), "m27: duplicate create should fail");
+
+    // Unlink.
+    assert!(fs::unlink(b"hello.txt"), "m27: unlink");
+    assert_eq!(fs::count(), 1, "m27: count after unlink");
+    assert_eq!(fs::lookup(b"hello.txt"), None, "m27: lookup after unlink");
+    fs::unlink(b"data.bin");
+
+    let _ = writeln!(w, "[m27-test] AXFS create/write/read/unlink  PASS");
 }
 
 /// M26: VirtIO block driver self-test.
