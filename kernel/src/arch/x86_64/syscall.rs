@@ -1,4 +1,4 @@
-//! SYSCALL/SYSRET infrastructure — M8.
+//! SYSCALL/SYSRET infrastructure — M8/M31.
 //!
 //! Sets up the three MSRs required for SYSCALL:
 //!   STAR   (0xC000_0081) — segment selectors for SYSCALL/SYSRET
@@ -9,6 +9,10 @@
 //! On SYSCALL entry the stub swaps to the per-CPU kernel stack via
 //! SWAPGS + IA32_KERNEL_GS_BASE, saves the minimal user state, and
 //! calls `syscall_dispatch(nr, a0, a1, a2)`.
+//!
+//! M31 extends the exit path: after dispatch, `signal_check` is called to
+//! detect pending signals and optionally redirect the user return context
+//! (user RIP, RSP, RFLAGS) through `CPU_SCRATCH` before SYSRETQ.
 
 use core::arch::global_asm;
 
@@ -28,14 +32,36 @@ const MSR_KERNEL_GS_BASE:  u32 = 0xC000_0102;
 
 #[repr(C)]
 pub struct CpuScratch {
-    pub kernel_rsp: u64,   // [0]  loaded into RSP on entry
-    pub user_rsp:   u64,   // [8]  where user RSP is saved
+    pub kernel_rsp:  u64,  // [0]   loaded into RSP on SYSCALL entry
+    pub user_rsp:    u64,  // [8]   user RSP saved on SYSCALL; may be updated by signal_check
+    pub user_rip:    u64,  // [16]  user RIP (rcx); may be redirected to signal handler
+    pub user_rflags: u64,  // [24]  user RFLAGS (r11); TF cleared on signal delivery
 }
 
 static mut CPU_SCRATCH: CpuScratch = CpuScratch {
-    kernel_rsp: 0,
-    user_rsp:   0,
+    kernel_rsp:  0,
+    user_rsp:    0,
+    user_rip:    0,
+    user_rflags: 0,
 };
+
+// ── CPU_SCRATCH accessors (for syscall/mod.rs and signal module) ──────────
+
+/// Read the user RSP saved at SYSCALL entry.
+pub fn scratch_user_rsp() -> u64 {
+    unsafe { CPU_SCRATCH.user_rsp }
+}
+
+/// Overwrite the user context that SYSRETQ will restore.
+///
+/// Called by `sys_sigreturn` to restore the pre-signal user state.
+pub fn set_scratch_context(rip: u64, rflags: u64, rsp: u64) {
+    unsafe {
+        CPU_SCRATCH.user_rip    = rip;
+        CPU_SCRATCH.user_rflags = rflags;
+        CPU_SCRATCH.user_rsp    = rsp;
+    }
+}
 
 // ── Inline MSR helpers ────────────────────────────────────────────────────
 
@@ -76,7 +102,10 @@ unsafe fn wrmsr(msr: u32, val: u64) {
 //   rsi  = arg1
 //   rdx  = arg2
 //
-// We preserve rcx/r11 across the call so SYSRETQ works.
+// M31: user RIP and RFLAGS are also mirrored into CPU_SCRATCH[16/24] so that
+// `signal_check` (called after dispatch) can redirect the return context for
+// signal delivery.  SYSRETQ reloads rcx/r11 from scratch rather than the
+// kernel stack so any modification by signal_check takes effect.
 
 global_asm!(
     r#"
@@ -90,9 +119,13 @@ global_asm!(
         // load kernel RSP from scratch[0]
         movq  %gs:0, %rsp
 
-        // Build a minimal frame: save registers clobbered by C call
-        pushq %rcx        // user RIP
-        pushq %r11        // user RFLAGS
+        // Mirror user RIP/RFLAGS into scratch[16/24] for signal_check.
+        movq  %rcx, %gs:16
+        movq  %r11, %gs:24
+
+        // Build a minimal frame: save registers clobbered by C call.
+        pushq %rcx        // user RIP   (kept on stack; discarded on return)
+        pushq %r11        // user RFLAGS (kept on stack; discarded on return)
         pushq %rbp
         pushq %rbx
         pushq %r12
@@ -110,18 +143,26 @@ global_asm!(
         // rdi = nr (was rax)
         callq syscall_dispatch
 
-        // restore
+        // Preserve syscall return value across signal_check (which may
+        // clobber rax per SysV).
+        pushq %rax
+        callq signal_check
+        popq  %rax
+
+        // Restore callee-saved registers.
         popq  %r15
         popq  %r14
         popq  %r13
         popq  %r12
         popq  %rbx
         popq  %rbp
-        popq  %r11        // user RFLAGS
-        popq  %rcx        // user RIP
+        popq  %r11        // discard stale copy (reload from scratch below)
+        popq  %rcx        // discard stale copy (reload from scratch below)
 
-        // restore user RSP
-        movq  %gs:8, %rsp
+        // Reload user context from scratch (signal_check may have updated it).
+        movq  %gs:16, %rcx   // user RIP
+        movq  %gs:24, %r11   // user RFLAGS
+        movq  %gs:8,  %rsp   // user RSP
         swapgs
         sysretq
     "#,
@@ -131,6 +172,34 @@ global_asm!(
 #[allow(dead_code)]
 unsafe extern "C" {
     fn syscall_entry();
+}
+
+// ── Signal check (called from assembly after every syscall dispatch) ───────
+
+/// Check for a pending deliverable signal for the current process.
+///
+/// If one is found and a handler is registered, builds a signal frame on
+/// the user stack and updates `CPU_SCRATCH` so that SYSRETQ redirects
+/// execution to the handler instead of the original user RIP.
+///
+/// # Safety (assembly contract)
+/// Called from the `syscall_entry` stub with the kernel stack active and
+/// interrupts disabled.  Must not use the user stack.
+#[unsafe(no_mangle)]
+pub extern "C" fn signal_check() {
+    let pid = crate::sched::current_id() as u32;
+    let (user_rip, user_rsp, user_rflags) = unsafe {
+        (CPU_SCRATCH.user_rip, CPU_SCRATCH.user_rsp, CPU_SCRATCH.user_rflags)
+    };
+    if let Some(d) = unsafe {
+        crate::signal::prepare_delivery(pid, user_rip, user_rsp, user_rflags)
+    } {
+        unsafe {
+            CPU_SCRATCH.user_rip    = d.handler_va;
+            CPU_SCRATCH.user_rsp    = d.new_rsp;
+            CPU_SCRATCH.user_rflags &= !0x100; // clear TF (Trap Flag)
+        }
+    }
 }
 
 // ── Public init ───────────────────────────────────────────────────────────

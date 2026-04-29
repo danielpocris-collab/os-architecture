@@ -49,6 +49,22 @@ static NEXT_PID: core::sync::atomic::AtomicU32 =
 
 // ── Public API ────────────────────────────────────────────────────────────
 
+/// Insert a process entry with a specific PID (used by tests and init).
+///
+/// Silently returns if `pid` is already in the table.
+pub fn create_with_pid(pid: u32, ppid: u32) {
+    let mut procs = PROCS.lock();
+    if procs.iter().any(|p| p.pid == pid) { return; }
+    procs.push(Proc { pid, ppid, state: ProcState::Running, pending: 0, wait_waker: None });
+}
+
+/// Remove the process entry for `pid` regardless of its state.
+///
+/// Used by tests to clean up ephemeral process entries.
+pub fn cleanup(pid: u32) {
+    PROCS.lock().retain(|p| p.pid != pid);
+}
+
 /// Allocate a new process entry and return its PID.
 pub fn create(ppid: u32) -> u32 {
     let pid = NEXT_PID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

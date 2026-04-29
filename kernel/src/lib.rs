@@ -33,6 +33,7 @@ pub mod sched;
 pub mod syscall;
 pub mod time;
 pub mod security;
+pub mod signal;
 pub mod tls;
 pub mod vfs;
 pub mod vmo;
@@ -241,7 +242,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     unsafe { security::enable_smep_smap() };
     m30_selftest();
 
-    drivers::uart::write_str("[kernel] M30 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M31: Userspace signal delivery — sigaction, SigFrame, sigreturn.
+    // ------------------------------------------------------------------
+    m31_selftest();
+
+    drivers::uart::write_str("[kernel] M31 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -381,6 +387,83 @@ unsafe fn m8_init_and_test() {
 }
 
 /// M29: TLS self-test.
+/// M31: userspace signal delivery self-test.
+fn m31_selftest() {
+    use core::fmt::Write as _;
+    use signal::{SigFrame, TRAMPOLINE, SA_RESETHAND};
+
+    let mut w = drivers::uart::Writer;
+
+    // ── sigaction registration ─────────────────────────────────────────────
+    let test_pid: u32 = 0xDEAD;
+    let handler_va: u64 = 0xCAFE_0000;
+
+    signal::register(test_pid, 10 /* SIGUSR1 */, handler_va, 0);
+    signal::register(test_pid, 12 /* SIGUSR2 */, 0xBEEF_0000, SA_RESETHAND);
+
+    // ── SigFrame layout ────────────────────────────────────────────────────
+    assert_eq!(
+        core::mem::size_of::<SigFrame>(),
+        48,
+        "m31: SigFrame size must be 48 bytes"
+    );
+    // Trampoline must start with `mov eax, 15`.
+    assert_eq!(TRAMPOLINE[0], 0xb8, "m31: trampoline[0] == 0xb8 (mov eax,imm32)");
+    assert_eq!(TRAMPOLINE[1], 15,   "m31: trampoline[1] == 15 (SYS_SIGRETURN)");
+    assert_eq!(TRAMPOLINE[5], 0x0f, "m31: trampoline[5] == 0x0f (syscall byte 0)");
+    assert_eq!(TRAMPOLINE[6], 0x05, "m31: trampoline[6] == 0x05 (syscall byte 1)");
+    let _ = writeln!(w, "[m31-test] SigFrame layout + trampoline bytes     PASS");
+
+    // ── Delivery round-trip via kernel buffer ──────────────────────────────
+    // Simulate delivery: write a SigFrame into a kernel buffer acting as the
+    // "user stack", then read it back via restore_from_frame.
+    // (End-to-end ring-3 delivery requires a running user task.)
+    let mut stack_buf = [0u8; 256];
+    // Fake user_rsp points to top of stack_buf (high address).
+    let buf_top = stack_buf.as_mut_ptr() as u64 + 256;
+    let saved_rip    = 0x1234_5678_u64;
+    let saved_rflags = 0x0000_0202_u64; // IF set
+    let saved_rsp    = buf_top;
+
+    // Create a temporary process entry, then pend SIGUSR1 on it.
+    process::create_with_pid(test_pid, 0);
+    process::kill(test_pid, 10);
+
+    let delivery = unsafe {
+        signal::prepare_delivery(test_pid, saved_rip, saved_rsp, saved_rflags)
+    };
+    let delivery = delivery.expect("m31: prepare_delivery returned None");
+    assert_eq!(delivery.handler_va, handler_va, "m31: handler_va mismatch");
+
+    // The frame is written at (buf_top - sizeof(SigFrame)) & !0xF.
+    let frame_va = (buf_top - 48) & !0xF;
+    let (got_rip, got_rflags, got_rsp) =
+        unsafe { signal::restore_from_frame(frame_va) }
+            .expect("m31: restore_from_frame returned None");
+    assert_eq!(got_rip,    saved_rip,    "m31: restored rip mismatch");
+    assert_eq!(got_rflags, saved_rflags, "m31: restored rflags mismatch");
+    assert_eq!(got_rsp,    saved_rsp,    "m31: restored rsp mismatch");
+    let _ = writeln!(w, "[m31-test] SigFrame write + restore round-trip    PASS");
+
+    // ── SA_RESETHAND: handler cleared after delivery ───────────────────────
+    process::kill(test_pid, 12); // SIGUSR2
+    let d2 = unsafe {
+        signal::prepare_delivery(test_pid, 0, buf_top, 0x202)
+    };
+    assert!(d2.is_some(), "m31: SIGUSR2 delivery returned None");
+    // Handler was SA_RESETHAND; second delivery should find no handler.
+    process::kill(test_pid, 12);
+    let d3 = unsafe {
+        signal::prepare_delivery(test_pid, 0, buf_top, 0x202)
+    };
+    assert!(d3.is_none(), "m31: SA_RESETHAND — handler should be cleared");
+    let _ = writeln!(w, "[m31-test] SA_RESETHAND one-shot handler          PASS");
+
+    // Cleanup.
+    signal::cleanup(test_pid);
+    process::cleanup(test_pid);
+}
+
 /// M30: security hardening self-test.
 fn m30_selftest() {
     use core::fmt::Write as _;

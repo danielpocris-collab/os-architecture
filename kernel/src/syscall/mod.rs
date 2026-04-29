@@ -1,4 +1,4 @@
-//! Kernel syscall dispatch table — M8/M15/M16/M17/M18/M19/M21.
+//! Kernel syscall dispatch table — M8/M15/M16/M17/M18/M19/M21/M31.
 //!
 //! Numbers follow Linux x86_64 convention where possible:
 //!   SYS_READ          =   0   read(fd, buf, len)
@@ -51,6 +51,8 @@ pub const SYS_VMO_MAP:       u64 = 507; // vmo_map(handle, va, offset<<32|len, p
 pub const SYS_VMO_CLOSE:     u64 = 508; // vmo_close(handle)
 pub const SYS_CAP_SEND:      u64 = 509; // cap_send(chan_handle, msg_ptr, cap_handle)
 pub const SYS_CAP_RECV:      u64 = 510; // cap_recv(chan_handle, msg_ptr, out_handle_ptr)
+pub const SYS_SIGACTION:     u64 =  13; // sigaction(sig, handler_va, flags)
+pub const SYS_SIGRETURN:     u64 =  15; // sigreturn() — restore context from SigFrame
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -90,6 +92,8 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_VMO_CLOSE     => sys_vmo_close(a0),
         SYS_CAP_SEND      => sys_cap_send(a0, a1, a2),
         SYS_CAP_RECV      => sys_cap_recv(a0, a1, a2),
+        SYS_SIGACTION     => sys_sigaction(a0, a1, a2),
+        SYS_SIGRETURN     => sys_sigreturn(),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -508,4 +512,27 @@ fn sys_exec(elf_ptr: u64, elf_len: u64) -> u64 {
 
     let _ = pid;
     loaded.entry as u64
+}
+
+// ── M31: signal syscalls ──────────────────────────────────────────────────
+
+/// sigaction(sig, handler_va, flags) — register a userspace signal handler.
+fn sys_sigaction(sig: u64, handler_va: u64, flags: u64) -> u64 {
+    let pid = current_pid();
+    crate::signal::register(pid, sig as u8, handler_va, flags as u32);
+    0
+}
+
+/// sigreturn() — restore the user context saved in the SigFrame.
+///
+/// The trampoline in the SigFrame calls this via `syscall` after the handler
+/// returns.  At that point the user RSP in CPU_SCRATCH points to the SigFrame
+/// base, so we read the saved context from there and overwrite the scratch
+/// values that SYSRETQ will reload.
+fn sys_sigreturn() -> u64 {
+    let frame_va = crate::arch::x86_64::syscall::scratch_user_rsp();
+    if let Some((rip, rflags, rsp)) = unsafe { crate::signal::restore_from_frame(frame_va) } {
+        crate::arch::x86_64::syscall::set_scratch_context(rip, rflags, rsp);
+    }
+    0
 }
