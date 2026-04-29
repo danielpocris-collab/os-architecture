@@ -1,4 +1,8 @@
-//! Kernel IPC — synchronous message channels — M11.
+//! Kernel IPC — synchronous message channels — M11/M24.
+//!
+//! M24 adds capability transfer: `cap_send` / `cap_recv` pair that transfers
+//! a `KernelObject` from the sender's handle table to the receiver's table,
+//! atomically with a 64-byte payload message.
 //!
 //! Each `Channel` is a bounded MPSC queue (capacity `CAP`).
 //! - `send` blocks the calling task if the queue is full.
@@ -194,4 +198,87 @@ pub fn poll_readable(id: ChanId) -> bool {
     let idx = id.0 as usize;
     if idx >= MAX_CHANS { return false; }
     chans[idx].as_ref().map_or(false, |ch| ch.count > 0)
+}
+
+// ── M24: Capability transfer ──────────────────────────────────────────────
+
+/// A message paired with an optional kernel object (capability).
+///
+/// The sender's handle is closed after the transfer; the receiver gets a
+/// new handle in its own table pointing to the same kernel object.
+pub struct CapMessage {
+    pub data: [u8; 64],
+    pub cap:  Option<crate::handle::KernelObject>,
+}
+
+/// A pending capability message sitting in the transfer queue.
+struct PendingCap {
+    data: [u8; 64],
+    cap:  Option<crate::handle::KernelObject>,
+    /// Sender task ID (for blocking send).
+    sender: u64,
+}
+
+/// Per-channel cap queue (separate from the data ring to keep it simple).
+static CAP_QUEUE: spin::Mutex<alloc::vec::Vec<(ChanId, PendingCap)>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Send a capability message.  Blocks until the receiver calls `cap_recv`.
+///
+/// `src_pid` is the sending process; `handle` is the handle being transferred
+/// (it is closed from the sender's table and re-allocated in the receiver's).
+pub fn cap_send(
+    id:      ChanId,
+    data:    [u8; 64],
+    src_pid: u32,
+    handle:  crate::handle::Handle,
+) -> bool {
+    // Extract the kernel object from the sender's handle table.
+    let obj = crate::handle::get(src_pid, handle);
+    crate::handle::close(src_pid, handle);
+
+    let tid = crate::sched::current_id();
+    {
+        let mut q = CAP_QUEUE.lock();
+        q.push((id, PendingCap { data, cap: obj, sender: tid }));
+    }
+    // Block until receiver drains our entry.
+    crate::sched::block_current();
+    true
+}
+
+/// Receive a capability message.
+///
+/// `dst_pid` is the receiving process; the kernel object (if any) is
+/// installed into its handle table and the resulting handle index is returned
+/// in `out_handle` (set to `INVALID_HANDLE` if no cap was transferred).
+///
+/// Blocks until a sender calls `cap_send` on the same channel.
+pub fn cap_recv(
+    id:       ChanId,
+    dst_pid:  u32,
+    out_data: &mut [u8; 64],
+    out_handle: &mut crate::handle::Handle,
+) {
+    loop {
+        let entry = {
+            let mut q = CAP_QUEUE.lock();
+            let pos = q.iter().position(|(cid, _)| *cid == id);
+            pos.map(|i| q.remove(i))
+        };
+
+        if let Some((_, pending)) = entry {
+            *out_data = pending.data;
+            if let Some(obj) = pending.cap {
+                *out_handle = crate::handle::alloc(dst_pid, obj)
+                    .unwrap_or(crate::handle::INVALID_HANDLE);
+            } else {
+                *out_handle = crate::handle::INVALID_HANDLE;
+            }
+            crate::sched::wake(pending.sender);
+            return;
+        }
+
+        crate::sched::yield_now();
+    }
 }

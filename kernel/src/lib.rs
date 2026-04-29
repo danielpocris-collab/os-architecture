@@ -199,7 +199,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m23_selftest();
 
-    drivers::uart::write_str("[kernel] M23 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M24: Capability delegation — handle transfer through IPC channels.
+    // ------------------------------------------------------------------
+    m24_selftest();
+
+    drivers::uart::write_str("[kernel] M24 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -336,6 +341,97 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M24: capability delegation self-test.
+fn m24_selftest() {
+    use core::fmt::Write;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use handle::{Handle, KernelObject, INVALID_HANDLE};
+    use ipc::ChanId;
+
+    let mut w = drivers::uart::Writer;
+
+    // Two fake pids: sender and receiver.
+    let sender_pid   = 0xCAFE_0001u32;
+    let receiver_pid = 0xCAFE_0002u32;
+    handle::create_table(sender_pid);
+    handle::create_table(receiver_pid);
+
+    // Create a channel.
+    let chan = ipc::create().expect("m24: chan");
+
+    // Allocate a VMO and give the sender a handle to it.
+    let vmo_id = vmo::create(mm::types::PAGE_SIZE).expect("m24: vmo");
+    vmo::write(vmo_id, 0, b"cap-transfer");
+    let sender_vmo_handle = handle::alloc(sender_pid, KernelObject::Vmo(vmo_id))
+        .expect("m24: sender vmo handle");
+
+    // Give both pids a Chan handle so they can identify the channel.
+    let sender_chan_handle   = handle::alloc(sender_pid,   KernelObject::Chan(chan)).expect("m24: sender chan handle");
+    let receiver_chan_handle = handle::alloc(receiver_pid, KernelObject::Chan(chan)).expect("m24: receiver chan handle");
+
+    // Shared atomics for the spawned tasks.
+    static CHAN_ID:     AtomicU32 = AtomicU32::new(0);
+    static SENDER_PID: AtomicU32 = AtomicU32::new(0);
+    static SENDER_VMO_H: AtomicU32 = AtomicU32::new(0);
+    static SENDER_CHAN_H: AtomicU32 = AtomicU32::new(0);
+    CHAN_ID.store(chan.0, Ordering::Release);
+    SENDER_PID.store(sender_pid, Ordering::Release);
+    SENDER_VMO_H.store(sender_vmo_handle.0, Ordering::Release);
+    SENDER_CHAN_H.store(sender_chan_handle.0, Ordering::Release);
+
+    static RECV_PID: AtomicU32 = AtomicU32::new(0);
+    static RECV_CHAN_H: AtomicU32 = AtomicU32::new(0);
+    static GOT_HANDLE: AtomicU32 = AtomicU32::new(u32::MAX);
+    RECV_PID.store(receiver_pid, Ordering::Release);
+    RECV_CHAN_H.store(receiver_chan_handle.0, Ordering::Release);
+
+    fn sender_task() {
+        let pid    = SENDER_PID.load(Ordering::Acquire);
+        let chan   = ChanId(CHAN_ID.load(Ordering::Acquire));
+        let vmo_h  = Handle(SENDER_VMO_H.load(Ordering::Acquire));
+        let data   = *b"hello-cap\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        ipc::cap_send(chan, data, pid, vmo_h);
+    }
+
+    fn receiver_task() {
+        let pid    = RECV_PID.load(Ordering::Acquire);
+        let chan   = ChanId(CHAN_ID.load(Ordering::Acquire));
+        let mut data   = [0u8; 64];
+        let mut got_h  = INVALID_HANDLE;
+        ipc::cap_recv(chan, pid, &mut data, &mut got_h);
+        GOT_HANDLE.store(got_h.0, Ordering::Release);
+    }
+
+    unsafe { sched::init() };
+    sched::spawn("cap_sender",   sender_task);
+    sched::spawn("cap_receiver", receiver_task);
+
+    // Let both tasks run.
+    for _ in 0..16 { sched::yield_now(); }
+
+    let got_h = Handle(GOT_HANDLE.load(Ordering::Acquire));
+    assert_ne!(got_h, INVALID_HANDLE, "m24: receiver got INVALID_HANDLE");
+
+    // Verify the receiver can use the VMO via the transferred handle.
+    let obj = handle::get(receiver_pid, got_h).expect("m24: receiver can't get handle");
+    let KernelObject::Vmo(recv_vmo_id) = obj else {
+        panic!("m24: expected Vmo, got other");
+    };
+    let mut buf = [0u8; 12];
+    let n = vmo::read(recv_vmo_id, 0, &mut buf);
+    assert_eq!(n, 12, "m24: vmo::read returned {n}");
+    assert_eq!(&buf, b"cap-transfer", "m24: vmo data mismatch after cap transfer");
+
+    // Cleanup.
+    handle::close(receiver_pid, got_h);
+    vmo::release(recv_vmo_id);
+    ipc::destroy(chan);
+    handle::destroy_table(sender_pid);
+    handle::destroy_table(receiver_pid);
+
+    let _ = writeln!(w, "[m24-test] cap_send→cap_recv VMO handle={:?}  PASS", got_h);
 }
 
 /// M23: VMO self-test.

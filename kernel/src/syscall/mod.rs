@@ -49,6 +49,8 @@ pub const SYS_EPOLL_CTL:     u64 = 233; // epoll_ctl(epfd, op, fd, events)
 pub const SYS_VMO_CREATE:    u64 = 506; // vmo_create(size) → handle
 pub const SYS_VMO_MAP:       u64 = 507; // vmo_map(handle, va, offset<<32|len, prot)
 pub const SYS_VMO_CLOSE:     u64 = 508; // vmo_close(handle)
+pub const SYS_CAP_SEND:      u64 = 509; // cap_send(chan_handle, msg_ptr, cap_handle)
+pub const SYS_CAP_RECV:      u64 = 510; // cap_recv(chan_handle, msg_ptr, out_handle_ptr)
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -86,6 +88,8 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_VMO_CREATE    => sys_vmo_create(a0),
         SYS_VMO_MAP       => sys_vmo_map(a0, a1, a2),
         SYS_VMO_CLOSE     => sys_vmo_close(a0),
+        SYS_CAP_SEND      => sys_cap_send(a0, a1, a2),
+        SYS_CAP_RECV      => sys_cap_recv(a0, a1, a2),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -441,6 +445,36 @@ fn sys_vmo_close(raw_handle: u64) -> u64 {
         crate::vmo::release(id);
     }
     handle::close(pid, h);
+    0
+}
+
+// ── M24: capability transfer ──────────────────────────────────────────────
+
+fn sys_cap_send(raw_chan: u64, msg_ptr: u64, cap_handle: u64) -> u64 {
+    let pid    = current_pid();
+    let chan_h = handle::Handle(raw_chan as u32);
+    let chan   = match handle::get(pid, chan_h) {
+        Some(handle::KernelObject::Chan(c)) => c,
+        _ => return u64::MAX,
+    };
+    let data: [u8; 64] = unsafe { *(msg_ptr as *const [u8; 64]) };
+    let cap_h = handle::Handle(cap_handle as u32);
+    ipc::cap_send(chan, data, pid, cap_h);
+    0
+}
+
+fn sys_cap_recv(raw_chan: u64, msg_ptr: u64, out_handle_ptr: u64) -> u64 {
+    let pid    = current_pid();
+    let chan_h = handle::Handle(raw_chan as u32);
+    let chan   = match handle::get(pid, chan_h) {
+        Some(handle::KernelObject::Chan(c)) => c,
+        _ => return u64::MAX,
+    };
+    let mut data = [0u8; 64];
+    let mut got_handle = handle::INVALID_HANDLE;
+    ipc::cap_recv(chan, pid, &mut data, &mut got_handle);
+    unsafe { *(msg_ptr as *mut [u8; 64]) = data };
+    unsafe { *(out_handle_ptr as *mut u32) = got_handle.0 };
     0
 }
 
