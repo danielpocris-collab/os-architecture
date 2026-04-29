@@ -6,3 +6,4 @@
 
 pub mod pit;
 pub mod uart;
+pub mod virtio_blk;

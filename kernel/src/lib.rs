@@ -210,7 +210,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m25_selftest();
 
-    drivers::uart::write_str("[kernel] M25 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M26: VirtIO block driver (presence probe + mock-register test).
+    // ------------------------------------------------------------------
+    m26_selftest();
+
+    drivers::uart::write_str("[kernel] M26 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -347,6 +352,47 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M26: VirtIO block driver self-test.
+///
+/// On QEMU without a virtio-blk device the init returns false — we test that
+/// graceful path.  We also build a fake 4 KiB MMIO page with the magic value
+/// and verify that the register-read path fires correctly.
+fn m26_selftest() {
+    use core::fmt::Write as _;
+    use drivers::virtio_blk;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── Probe with wrong magic → init must return false ────────────────────
+    // Use a kernel scratch page as fake MMIO.
+    let page = mm::pmm::alloc_pages(0, mm::pmm::AllocFlags { zero: true })
+        .expect("m26: alloc fake mmio page");
+    let mmio_virt = page.phys.0 + KERNEL_VBASE;
+
+    // Write wrong magic.
+    unsafe { (mmio_virt as *mut u32).write_volatile(0xDEAD_BEEFu32) };
+    let found = virtio_blk::init(mmio_virt);
+    assert!(!found, "m26: init should return false for wrong magic");
+
+    // ── Probe with correct magic but wrong device-id ───────────────────────
+    unsafe {
+        let base = mmio_virt as *mut u32;
+        base.add(0).write_volatile(0x7472_6976u32); // magic "virt"
+        base.add(1).write_volatile(1u32);           // version=1
+        base.add(2).write_volatile(1u32);           // device_id=1 (net, not blk)
+    }
+    let found2 = virtio_blk::init(mmio_virt);
+    assert!(!found2, "m26: init should return false for non-blk device");
+
+    // Return the scratch page.
+    unsafe { mm::pmm::free_pages(page) };
+
+    // is_present() should be false since no real device initialised.
+    assert!(!virtio_blk::is_present(), "m26: is_present should be false");
+
+    let _ = writeln!(w, "[m26-test] virtio-blk probe (no device)  PASS");
 }
 
 /// M25: kernel event log self-test.
