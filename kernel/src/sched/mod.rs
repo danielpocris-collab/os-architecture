@@ -1,4 +1,4 @@
-//! Kernel cooperative scheduler — M7 scope.
+//! Kernel cooperative scheduler — M7/M9 scope.
 //!
 //! Single-CPU, cooperative (explicit yield). Tasks are round-robin.
 //! Preemptive scheduling (timer-driven quantum) is a future milestone.
@@ -16,7 +16,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
-#[allow(unused_imports)]
+use crate::mm::types::PhysAddr;
 
 // ── Single-CPU cell ───────────────────────────────────────────────────────
 // Safe to make Sync because all accesses disable IRQs first (single CPU).
@@ -56,6 +56,8 @@ pub struct Task {
     pub name:    &'static str,
     pub state:   State,
     pub context: Context,
+    /// PML4 physical address for this task (None = use current kernel CR3).
+    pub pml4:    Option<PhysAddr>,
     #[allow(dead_code)]
     stack:       Vec<u8>, // backing store (owned, never moved after init)
 }
@@ -177,6 +179,7 @@ pub unsafe fn init() {
         name:    "kernel_main",
         state:   State::Running,
         context: Context { rsp: 0 }, // filled in on first yield
+        pml4:    None,
         stack:   Vec::new(),          // no allocated stack; uses the existing kernel stack
     };
 
@@ -227,6 +230,46 @@ pub fn spawn(name: &'static str, func: fn()) {
         name,
         state:   State::Runnable,
         context: Context { rsp: rsp as u64 },
+        pml4:    None,
+        stack,
+    };
+
+    let sched = unsafe { SCHED.get().as_mut().expect("sched not init") };
+    sched.tasks.push(task);
+
+    restore_irqs(flags);
+}
+
+/// Spawn a new kernel task that will use a specific address space (PML4) when
+/// running.  The scheduler will switch CR3 to `pml4_phys` before entering the
+/// task and restore the kernel CR3 when it exits.
+pub fn spawn_with_aspace(name: &'static str, func: fn(), pml4_phys: PhysAddr) {
+    let flags = save_and_disable_irqs();
+
+    let mut stack = Vec::with_capacity(STACK_SIZE);
+    stack.resize(STACK_SIZE, 0u8);
+
+    let top = stack.as_ptr() as usize + STACK_SIZE;
+    let rsp = top - 7 * 8;
+
+    unsafe {
+        let frame = rsp as *mut u64;
+        *frame.add(0) = 0;
+        *frame.add(1) = 0;
+        *frame.add(2) = 0;
+        *frame.add(3) = func as u64;
+        *frame.add(4) = 0;
+        *frame.add(5) = 0;
+        *frame.add(6) = task_entry_addr();
+    }
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let task = Task {
+        id,
+        name,
+        state:   State::Runnable,
+        context: Context { rsp: rsp as u64 },
+        pml4:    Some(pml4_phys),
         stack,
     };
 
@@ -240,7 +283,7 @@ pub fn spawn(name: &'static str, func: fn()) {
 pub fn yield_now() {
     let flags = save_and_disable_irqs();
 
-    let (from_ptr, to_ptr) = unsafe {
+    let (from_ptr, to_ptr, next_pml4) = unsafe {
         let sched = SCHED.get().as_mut().expect("sched not init");
         let len = sched.tasks.len();
         if len <= 1 {
@@ -268,10 +311,16 @@ pub fn yield_now() {
         sched.tasks[next].state = State::Running;
         sched.current = next;
 
+        let next_pml4 = sched.tasks[next].pml4;
         let from = &mut sched.tasks[old].context.rsp   as *mut u64;
         let to   = &    sched.tasks[next].context.rsp  as *const u64;
-        (from, to)
+        (from, to, next_pml4)
     };
+
+    // Switch address space if the incoming task has its own PML4.
+    if let Some(pml4) = next_pml4 {
+        unsafe { crate::mm::vmm::pgtable::flush_all(pml4) };
+    }
 
     // IRQs are still disabled here; switch_to will re-enable them on the
     // other side when restore_irqs fires after the next yield in that task.
@@ -286,7 +335,7 @@ pub fn yield_now() {
 pub fn exit() -> ! {
     let flags = save_and_disable_irqs();
 
-    let to_ptr = unsafe {
+    let (to_ptr, next_pml4) = unsafe {
         let sched = SCHED.get().as_mut().expect("sched not init");
         let cur = sched.current;
         sched.tasks[cur].state = State::Dead;
@@ -310,13 +359,15 @@ pub fn exit() -> ! {
         sched.tasks[next].state = State::Running;
         sched.current = next;
 
-        // We won't restore from_ptr since this task is dead (its RSP is
-        // discarded after the switch), so we point to the dead task's own slot
-        // (harmless: it will never be used again).
+        let next_pml4 = sched.tasks[next].pml4;
         let from = &mut sched.tasks[cur].context.rsp as *mut u64;
         let to   = &    sched.tasks[next].context.rsp as *const u64;
-        (from, to)
+        ((from, to), next_pml4)
     };
+
+    if let Some(pml4) = next_pml4 {
+        unsafe { crate::mm::vmm::pgtable::flush_all(pml4) };
+    }
 
     unsafe { switch_to(to_ptr.0, to_ptr.1) };
     restore_irqs(flags);

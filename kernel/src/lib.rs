@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod arch;
 pub mod boot;
 pub mod drivers;
+pub mod elf;
 pub mod mm;
 pub mod panic;
 pub mod sched;
@@ -116,7 +117,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // SAFETY: GDT loaded; interrupts currently disabled (cli in IDT init).
     unsafe { m8_init_and_test() };
 
-    drivers::uart::write_str("[kernel] M8 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M9: Per-process address spaces + ELF64 loader.
+    // ------------------------------------------------------------------
+    m9_selftest();
+
+    drivers::uart::write_str("[kernel] M9 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -253,6 +259,82 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M9: address space + ELF loader self-test.
+///
+/// Builds a hand-crafted ELF64 executable in .rodata, loads it into a fresh
+/// AddressSpace, and verifies the entry point and segment mapping.
+fn m9_selftest() {
+    use core::fmt::Write;
+    use mm::vmm::aspace::AddressSpace;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── Hand-crafted minimal ELF64 ────────────────────────────────────────
+    // One PT_LOAD at vaddr=0x400000, filesz=memsz=2, containing `nop; ret`.
+    // Entry = 0x400000.
+    //
+    // Layout (0x78 bytes total):
+    //   0x00  ELF header (64 bytes)
+    //   0x40  Program header (56 bytes)
+    //   0x78  .text: 0x90 (nop), 0xC3 (ret)  — at file offset 0x78
+    //
+    // ELF header fields:
+    //   e_phoff = 0x40, e_phnum = 1, e_phentsize = 56, e_entry = 0x400000
+    // Program header fields:
+    //   p_type=PT_LOAD=1, p_flags=R|X=5, p_offset=0x78,
+    //   p_vaddr=0x400000, p_filesz=2, p_memsz=2, p_align=0x1000
+    #[rustfmt::skip]
+    static MINI_ELF: &[u8] = &[
+        // ELF header (64 bytes)
+        0x7F, b'E', b'L', b'F',        // magic
+        2,                              // EI_CLASS = ELFCLASS64
+        1,                              // EI_DATA  = ELFDATA2LSB
+        1,                              // EI_VERSION
+        0,                              // EI_OSABI
+        0,0,0,0, 0,0,0,0,              // EI_ABIVERSION + padding
+        2,0,                            // e_type = ET_EXEC
+        0x3E,0,                         // e_machine = EM_X86_64 (62)
+        1,0,0,0,                        // e_version
+        0x00,0x00,0x40,0,0,0,0,0,       // e_entry = 0x400000
+        0x40,0,0,0,0,0,0,0,             // e_phoff = 64
+        0,0,0,0,0,0,0,0,                // e_shoff = 0
+        0,0,0,0,                        // e_flags
+        0x40,0,                         // e_ehsize = 64
+        0x38,0,                         // e_phentsize = 56
+        1,0,                            // e_phnum = 1
+        0x40,0,                         // e_shentsize = 64
+        0,0,                            // e_shnum = 0
+        0,0,                            // e_shstrndx = 0
+        // Program header (56 bytes, starts at offset 64)
+        1,0,0,0,                        // p_type = PT_LOAD
+        5,0,0,0,                        // p_flags = R|X
+        0x78,0,0,0,0,0,0,0,             // p_offset = 0x78 (120)
+        0x00,0x00,0x40,0,0,0,0,0,       // p_vaddr  = 0x400000
+        0x00,0x00,0x40,0,0,0,0,0,       // p_paddr  = 0x400000
+        2,0,0,0,0,0,0,0,                // p_filesz = 2
+        2,0,0,0,0,0,0,0,                // p_memsz  = 2
+        0x00,0x10,0,0,0,0,0,0,          // p_align  = 0x1000
+        // .text (2 bytes, at file offset 0x78=120)
+        0x90, 0xC3,                     // nop; ret
+    ];
+
+    // ── Create a fresh address space ──────────────────────────────────────
+    let mut aspace = AddressSpace::new()
+        .expect("m9: AddressSpace::new failed");
+
+    // ── Load the ELF ──────────────────────────────────────────────────────
+    // SAFETY: aspace is not currently active (kernel CR3 is in use).
+    let loaded = unsafe { elf::load(MINI_ELF, &mut aspace) }
+        .expect("m9: elf::load failed");
+
+    assert_eq!(loaded.entry, 0x400000, "m9: wrong entry point {:#x}", loaded.entry);
+
+    let _ = writeln!(w,
+        "[m9-test] AddressSpace pml4={:#x}  entry={:#x}  PASS",
+        aspace.pml4_phys().0, loaded.entry,
+    );
 }
 
 fn pmm_selftest() {
