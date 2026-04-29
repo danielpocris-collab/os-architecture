@@ -46,6 +46,9 @@ pub const SYS_EXEC:          u64 = 59;  // exec(elf_ptr, elf_len)
 pub const SYS_EPOLL_CREATE:  u64 = 213; // epoll_create() → epfd
 pub const SYS_EPOLL_WAIT:    u64 = 232; // epoll_wait(epfd, buf, max, timeout_ns)
 pub const SYS_EPOLL_CTL:     u64 = 233; // epoll_ctl(epfd, op, fd, events)
+pub const SYS_VMO_CREATE:    u64 = 506; // vmo_create(size) → handle
+pub const SYS_VMO_MAP:       u64 = 507; // vmo_map(handle, va, offset<<32|len, prot)
+pub const SYS_VMO_CLOSE:     u64 = 508; // vmo_close(handle)
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -78,10 +81,11 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_FORK          => sys_fork(),
         SYS_EXEC          => sys_exec(a0, a1),
         SYS_EPOLL_CREATE  => sys_epoll_create(),
-        // a0=epfd, a1=op<<32|fd, a2=events (data=0 for kernel use)
         SYS_EPOLL_CTL     => sys_epoll_ctl(a0, a1, a2),
-        // a0=epfd, a1=evbuf_ptr, a2=max<<32|timeout_ms
         SYS_EPOLL_WAIT    => sys_epoll_wait(a0, a1, a2),
+        SYS_VMO_CREATE    => sys_vmo_create(a0),
+        SYS_VMO_MAP       => sys_vmo_map(a0, a1, a2),
+        SYS_VMO_CLOSE     => sys_vmo_close(a0),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -377,6 +381,67 @@ fn sys_epoll_wait(epfd: u64, evbuf_ptr: u64, max_timeout: u64) -> u64 {
     let buf: *mut crate::epoll::EpollEvent = evbuf_ptr as *mut _;
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, max) };
     crate::epoll::wait(epfd_u, slice, timeout_ns) as u64
+}
+
+// ── M23: VMO ──────────────────────────────────────────────────────────────
+
+fn sys_vmo_create(size: u64) -> u64 {
+    let pid = current_pid();
+    let id = match crate::vmo::create(size as usize) {
+        Some(id) => id,
+        None     => return u64::MAX,
+    };
+    match handle::alloc(pid, handle::KernelObject::Vmo(id)) {
+        Some(h) => h.0 as u64,
+        None    => { crate::vmo::release(id); u64::MAX }
+    }
+}
+
+/// a1 = va, a2 = (offset << 32) | len.  Prot: a0 high 8 bits = prot bits.
+/// We encode: a0 = handle<<8 | prot_bits.
+fn sys_vmo_map(handle_prot: u64, va: u64, offset_len: u64) -> u64 {
+    use crate::mm::types::{Prot, VirtAddr};
+    use crate::mm::vmm::active_aspace;
+
+    let raw_handle = (handle_prot >> 8) as u32;
+    let prot_bits  = (handle_prot & 0xFF) as u32;
+    let offset     = (offset_len >> 32) as usize;
+    let len        = (offset_len & 0xFFFF_FFFF) as usize;
+
+    let mut prot = Prot::empty();
+    if prot_bits & 1 != 0 { prot |= Prot::READ; }
+    if prot_bits & 2 != 0 { prot |= Prot::WRITE; }
+    if prot_bits & 4 != 0 { prot |= Prot::EXECUTE; }
+
+    let pid = current_pid();
+    let h   = handle::Handle(raw_handle);
+    let id  = match handle::get(pid, h) {
+        Some(handle::KernelObject::Vmo(id)) => id,
+        _ => return u64::MAX,
+    };
+
+    let asp_ptr = unsafe { *active_aspace() };
+    match asp_ptr {
+        None => u64::MAX,
+        Some(ptr) => {
+            let asp = unsafe { &mut *ptr };
+            if crate::vmo::map(id, asp, VirtAddr::new(va as usize), offset, len, prot) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+    }
+}
+
+fn sys_vmo_close(raw_handle: u64) -> u64 {
+    let pid = current_pid();
+    let h   = handle::Handle(raw_handle as u32);
+    if let Some(handle::KernelObject::Vmo(id)) = handle::get(pid, h) {
+        crate::vmo::release(id);
+    }
+    handle::close(pid, h);
+    0
 }
 
 fn sys_exec(elf_ptr: u64, elf_len: u64) -> u64 {

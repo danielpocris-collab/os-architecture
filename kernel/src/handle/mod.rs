@@ -18,6 +18,7 @@ use spin::Mutex;
 
 use crate::ipc::ChanId;
 use crate::mm::types::{Prot, VirtAddr};
+use crate::vmo::VmoId;
 
 // ── Handle ────────────────────────────────────────────────────────────────
 
@@ -34,7 +35,10 @@ pub const INVALID_HANDLE: Handle = Handle(u32::MAX);
 pub enum KernelObject {
     Chan(ChanId),
     Proc(u32),
-    Vmo { base: VirtAddr, len: usize, prot: Prot },
+    /// Legacy anonymous region (pre-M23 placeholder).
+    AnonRegion { base: VirtAddr, len: usize, prot: Prot },
+    /// M23: Virtual Memory Object.
+    Vmo(VmoId),
 }
 
 // ── Per-process handle table ──────────────────────────────────────────────

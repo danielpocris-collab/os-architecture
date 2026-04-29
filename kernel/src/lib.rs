@@ -30,6 +30,7 @@ pub mod sched;
 pub mod syscall;
 pub mod time;
 pub mod vfs;
+pub mod vmo;
 
 /// Higher-half kernel virtual base.
 ///
@@ -193,7 +194,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m22_selftest();
 
-    drivers::uart::write_str("[kernel] M22 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M23: VMO — virtual memory objects (shared memory regions).
+    // ------------------------------------------------------------------
+    m23_selftest();
+
+    drivers::uart::write_str("[kernel] M23 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -330,6 +336,46 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M23: VMO self-test.
+fn m23_selftest() {
+    use core::fmt::Write;
+    use mm::vmm::aspace::AddressSpace;
+    use mm::types::{Prot, VirtAddr, PAGE_SIZE};
+    let mut w = drivers::uart::Writer;
+
+    // ── Create a VMO, write data, read it back ─────────────────────────────
+    let id = vmo::create(2 * PAGE_SIZE).expect("m23: vmo::create");
+
+    let written = vmo::write(id, 0, b"Hello VMO");
+    assert_eq!(written, 9, "m23: vmo::write returned {written}");
+
+    let mut buf = [0u8; 9];
+    let read = vmo::read(id, 0, &mut buf);
+    assert_eq!(read, 9, "m23: vmo::read returned {read}");
+    assert_eq!(&buf, b"Hello VMO", "m23: data mismatch");
+
+    // ── Map VMO into an address space and verify via translate ─────────────
+    let mut aspace = AddressSpace::new().expect("m23: aspace");
+    let va = VirtAddr::new(0x0030_0000);
+    let ok = vmo::map(id, &mut aspace, va, 0, 2 * PAGE_SIZE, Prot::RW);
+    assert!(ok, "m23: vmo::map failed");
+
+    let pa = unsafe { mm::vmm::pgtable::translate(aspace.pml4_phys(), va) }
+        .expect("m23: page not mapped after vmo::map");
+
+    // Read the sentinel back through the physical address.
+    let virt_ptr = (pa.0 + KERNEL_VBASE) as *const u8;
+    let got = unsafe { core::slice::from_raw_parts(virt_ptr, 9) };
+    assert_eq!(got, b"Hello VMO", "m23: mapped memory mismatch");
+
+    // ── Reference counting ─────────────────────────────────────────────────
+    assert_eq!(vmo::count(), 1, "m23: expected 1 VMO before release");
+    vmo::release(id);
+    assert_eq!(vmo::count(), 0, "m23: expected 0 VMOs after release");
+
+    let _ = writeln!(w, "[m23-test] VMO write/read/map  pa={:#x}  PASS", pa.0);
 }
 
 /// M22: epoll self-test.
