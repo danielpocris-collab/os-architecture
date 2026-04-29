@@ -43,6 +43,9 @@ pub const SYS_PROC_WAIT:     u64 = 504;
 pub const SYS_PROC_KILL:     u64 = 505;
 pub const SYS_FORK:          u64 = 57;  // Linux clone-like: fork active aspace
 pub const SYS_EXEC:          u64 = 59;  // exec(elf_ptr, elf_len)
+pub const SYS_EPOLL_CREATE:  u64 = 213; // epoll_create() → epfd
+pub const SYS_EPOLL_WAIT:    u64 = 232; // epoll_wait(epfd, buf, max, timeout_ns)
+pub const SYS_EPOLL_CTL:     u64 = 233; // epoll_ctl(epfd, op, fd, events)
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -74,6 +77,11 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_PROC_KILL     => sys_proc_kill(a0, a1),
         SYS_FORK          => sys_fork(),
         SYS_EXEC          => sys_exec(a0, a1),
+        SYS_EPOLL_CREATE  => sys_epoll_create(),
+        // a0=epfd, a1=op<<32|fd, a2=events (data=0 for kernel use)
+        SYS_EPOLL_CTL     => sys_epoll_ctl(a0, a1, a2),
+        // a0=epfd, a1=evbuf_ptr, a2=max<<32|timeout_ms
+        SYS_EPOLL_WAIT    => sys_epoll_wait(a0, a1, a2),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -339,6 +347,36 @@ fn sys_fork() -> u64 {
     }
 
     child_pid as u64
+}
+
+// ── M22: epoll ────────────────────────────────────────────────────────────
+
+fn sys_epoll_create() -> u64 {
+    crate::epoll::create() as u64
+}
+
+/// a1 encodes: high 32 bits = op, low 32 bits = fd.
+/// a2 = events bitmask.  User data is always 0 in this ABI.
+fn sys_epoll_ctl(epfd: u64, op_fd: u64, events: u64) -> u64 {
+    let epfd_u  = epfd as u32;
+    let op      = (op_fd >> 32) as u32;
+    let fd      = (op_fd & 0xFFFF_FFFF) as u32;
+    let ev      = events as u32;
+    if crate::epoll::ctl(epfd_u, op, fd, ev, 0) { 0 } else { u64::MAX }
+}
+
+/// a1 = pointer to output EpollEvent buffer, a2 encodes max<<32 | timeout_ms.
+fn sys_epoll_wait(epfd: u64, evbuf_ptr: u64, max_timeout: u64) -> u64 {
+    let epfd_u      = epfd as u32;
+    let max         = (max_timeout >> 32) as usize;
+    let timeout_ms  = (max_timeout & 0xFFFF_FFFF) as u64;
+    let timeout_ns  = if timeout_ms == u32::MAX as u64 { u64::MAX }
+                      else { timeout_ms * 1_000_000 };
+
+    let max = max.min(64);
+    let buf: *mut crate::epoll::EpollEvent = evbuf_ptr as *mut _;
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, max) };
+    crate::epoll::wait(epfd_u, slice, timeout_ns) as u64
 }
 
 fn sys_exec(elf_ptr: u64, elf_len: u64) -> u64 {

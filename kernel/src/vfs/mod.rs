@@ -12,7 +12,7 @@ use crate::ipc::{self, ChanId, Message};
 // ── File kind ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
-enum FileKind {
+pub enum FileKind {
     Uart,
     Chan(ChanId),
     PipeRead(ChanId),
@@ -51,7 +51,7 @@ fn alloc_fd(table: &mut FdTable, kind: FileKind) -> Option<u32> {
     None
 }
 
-fn get_kind(fd: u32) -> Option<FileKind> {
+pub fn get_kind(fd: u32) -> Option<FileKind> {
     let t = FD_TABLE.lock();
     if fd as usize >= MAX_FDS { return None; }
     t.0[fd as usize].as_ref().map(|f| f.kind)

@@ -19,6 +19,7 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod elf;
+pub mod epoll;
 pub mod futex;
 pub mod handle;
 pub mod ipc;
@@ -187,7 +188,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m21_selftest();
 
-    drivers::uart::write_str("[kernel] M21 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M22: epoll — event-driven I/O readiness notification.
+    // ------------------------------------------------------------------
+    m22_selftest();
+
+    drivers::uart::write_str("[kernel] M22 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -324,6 +330,54 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M22: epoll self-test.
+fn m22_selftest() {
+    use core::fmt::Write;
+    use epoll::{EpollEvent, EPOLLIN, EPOLLOUT, EPOLL_CTL_ADD, EPOLL_CTL_DEL};
+
+    let mut w = drivers::uart::Writer;
+
+    // Create an epoll instance.
+    let epfd = epoll::create();
+
+    // Open a UART fd (always writable) and a pipe.
+    let uart_fd = vfs::open_uart() as u32;
+    let mut rfd = 0u32;
+    let mut wfd = 0u32;
+    assert!(vfs::pipe(&mut rfd, &mut wfd), "m22: pipe failed");
+
+    // Watch UART for EPOLLOUT.
+    assert!(epoll::ctl(epfd, EPOLL_CTL_ADD, uart_fd, EPOLLOUT, 1), "m22: ctl uart");
+
+    // Watch pipe read end for EPOLLIN (nothing written yet → not ready).
+    assert!(epoll::ctl(epfd, EPOLL_CTL_ADD, rfd, EPOLLIN, 2), "m22: ctl rfd");
+
+    // epoll_wait with timeout_ns=0 (non-blocking poll).
+    let mut events = [EpollEvent { events: 0, data: 0 }; 8];
+    let n = epoll::wait(epfd, &mut events, 0);
+    // Only UART should be ready (EPOLLOUT).
+    assert_eq!(n, 1, "m22: expected 1 ready event, got {n}");
+    assert_eq!(events[0].events, EPOLLOUT, "m22: expected EPOLLOUT");
+    assert_eq!(events[0].data, 1, "m22: expected uart user_data=1");
+
+    // Write a byte to the pipe → pipe read end becomes readable.
+    vfs::write(wfd, b"X");
+    let n2 = epoll::wait(epfd, &mut events, 0);
+    assert_eq!(n2, 2, "m22: expected 2 ready events after pipe write, got {n2}");
+
+    // Del the pipe read fd and verify only UART remains.
+    assert!(epoll::ctl(epfd, EPOLL_CTL_DEL, rfd, 0, 0), "m22: del rfd");
+    let n3 = epoll::wait(epfd, &mut events, 0);
+    assert_eq!(n3, 1, "m22: after del, expected 1 event");
+
+    epoll::close(epfd);
+    vfs::close(uart_fd);
+    vfs::close(rfd);
+    vfs::close(wfd);
+
+    let _ = writeln!(w, "[m22-test] epoll events: {n} → {n2} → {n3}  PASS");
 }
 
 /// M21: fork/exec self-test.

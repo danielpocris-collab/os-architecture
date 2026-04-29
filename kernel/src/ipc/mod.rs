@@ -187,3 +187,11 @@ pub fn try_recv(id: ChanId) -> Option<Message> {
     if let Some(tid) = waiter { crate::sched::wake(tid); }
     Some(msg)
 }
+
+/// Non-blocking readiness check: true if the channel has at least one message.
+pub fn poll_readable(id: ChanId) -> bool {
+    let chans = channels().lock();
+    let idx = id.0 as usize;
+    if idx >= MAX_CHANS { return false; }
+    chans[idx].as_ref().map_or(false, |ch| ch.count > 0)
+}
