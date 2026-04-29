@@ -68,6 +68,7 @@ pub const SYS_TCP_ACCEPT:    u64 = 520; // tcp_accept(listener_fd) → conn_fd
 pub const SYS_POLL:          u64 =   7; // poll(fds_ptr, nfds, timeout_ns) → ready count
 pub const SYS_DUP:           u64 =  32; // dup(fd) → newfd
 pub const SYS_DUP2:          u64 =  33; // dup2(oldfd, newfd) → newfd
+pub const SYS_EVENTFD:       u64 = 284; // eventfd(initval, flags) → fd
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -124,6 +125,7 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_POLL          => sys_poll(a0, a1, a2),
         SYS_DUP           => sys_dup(a0),
         SYS_DUP2          => sys_dup2(a0, a1),
+        SYS_EVENTFD       => sys_eventfd(a0, a1),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -852,4 +854,13 @@ fn sys_dup(fd: u64) -> u64 {
 fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
     let r = crate::vfs::dup2(oldfd as u32, newfd as u32);
     if r < 0 { u64::MAX } else { r as u64 }
+}
+
+// ── M37: eventfd ──────────────────────────────────────────────────────────
+
+/// eventfd(initval, flags) — create a counter-based notification fd.
+fn sys_eventfd(initval: u64, flags: u64) -> u64 {
+    let id = crate::eventfd::create(initval, flags as u32);
+    let fd = crate::vfs::open_eventfd(id);
+    if fd < 0 { u64::MAX } else { fd as u64 }
 }

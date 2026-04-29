@@ -26,6 +26,8 @@ pub enum FileKind {
     TcpConn(crate::net::tcp::ConnId),
     /// A TCP listener (passive open).
     TcpListener(crate::net::tcp::ListenId),
+    /// An eventfd counter.
+    EventFd(crate::eventfd::EventFdId),
 }
 
 struct File {
@@ -96,6 +98,14 @@ pub fn open_chan(id: ChanId) -> i32 {
 /// Open an fd for an established TCP connection.
 pub fn open_tcp_conn(id: crate::net::tcp::ConnId) -> i32 {
     match alloc_fd(&mut FD_TABLE.lock(), FileKind::TcpConn(id)) {
+        Some(fd) => fd as i32,
+        None     => -1,
+    }
+}
+
+/// Open an fd for an eventfd.
+pub fn open_eventfd(id: crate::eventfd::EventFdId) -> i32 {
+    match alloc_fd(&mut FD_TABLE.lock(), FileKind::EventFd(id)) {
         Some(fd) => fd as i32,
         None     => -1,
     }
@@ -182,6 +192,11 @@ pub fn write(fd: u32, buf: &[u8]) -> isize {
         FileKind::TcpConn(id) => {
             crate::net::tcp::send(id, buf) as isize
         }
+        FileKind::EventFd(id) => {
+            if buf.len() < 8 { return -22; } // EINVAL
+            let val = u64::from_ne_bytes(buf[..8].try_into().unwrap());
+            if crate::eventfd::write(id, val) { 8 } else { -22 }
+        }
     }).unwrap_or(-9)
 }
 
@@ -210,6 +225,12 @@ pub fn read(fd: u32, buf: &mut [u8]) -> isize {
         FileKind::TcpConn(id) => {
             let n = crate::net::tcp::recv(id, buf);
             n as isize
+        }
+        FileKind::EventFd(id) => {
+            if buf.len() < 8 { return -22; } // EINVAL
+            let val = crate::eventfd::read(id);
+            buf[..8].copy_from_slice(&val.to_ne_bytes());
+            8
         }
         FileKind::Dir(did) => {
             let items = crate::fs::list_dir(did);
@@ -313,6 +334,7 @@ pub fn close(fd: u32) {
         match file.kind {
             FileKind::TcpConn(id)     => crate::net::tcp::close_conn(id),
             FileKind::TcpListener(id) => crate::net::tcp::close_listener(id),
+            FileKind::EventFd(id)     => crate::eventfd::close(id),
             _ => {}
         }
     }

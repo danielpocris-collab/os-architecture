@@ -19,6 +19,7 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod elf;
+pub mod eventfd;
 pub mod epoll;
 pub mod fs;
 pub mod futex;
@@ -272,7 +273,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m36_selftest();
 
-    drivers::uart::write_str("[kernel] M36 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M37: eventfd — counter-based event notification file descriptor.
+    // ------------------------------------------------------------------
+    m37_selftest();
+
+    drivers::uart::write_str("[kernel] M37 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -413,6 +419,67 @@ unsafe fn m8_init_and_test() {
 
 /// M29: TLS self-test.
 /// M35: TCP loopback self-test.
+/// M37: eventfd self-test.
+fn m37_selftest() {
+    use core::fmt::Write as _;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── basic counter: write adds, read drains ────────────────────────────
+    let id = eventfd::create(0, 0);
+    assert_eq!(eventfd::count(), 1, "m37: one eventfd");
+    assert!(!eventfd::poll_readable(id), "m37: counter=0 not readable");
+
+    assert!(eventfd::write(id, 5), "m37: write 5");
+    assert!(eventfd::poll_readable(id), "m37: counter=5 is readable");
+
+    let val = eventfd::read(id);
+    assert_eq!(val, 5, "m37: read returns 5");
+    assert!(!eventfd::poll_readable(id), "m37: counter=0 after read");
+
+    // ── read when zero returns 0 (non-blocking) ───────────────────────────
+    let val2 = eventfd::read(id);
+    assert_eq!(val2, 0, "m37: read on empty returns 0");
+    let _ = writeln!(w, "[m37-test] write + read + poll_readable           PASS");
+
+    // ── semaphore mode: each read decrements by 1 ────────────────────────
+    let sem_id = eventfd::create(3, eventfd::EFD_SEMAPHORE);
+    assert!(eventfd::poll_readable(sem_id), "m37: sem counter=3 readable");
+    assert_eq!(eventfd::read(sem_id), 1, "m37: sem read #1 = 1");
+    assert_eq!(eventfd::read(sem_id), 1, "m37: sem read #2 = 1");
+    assert_eq!(eventfd::read(sem_id), 1, "m37: sem read #3 = 1");
+    assert!(!eventfd::poll_readable(sem_id), "m37: sem drained");
+    assert_eq!(eventfd::read(sem_id), 0, "m37: sem read on empty = 0");
+    let _ = writeln!(w, "[m37-test] semaphore mode                         PASS");
+
+    // ── VFS integration: write/read through fd using u64 wire encoding ───
+    let fd = vfs::open_eventfd(id) as u32;
+    // Write value 10 as little-endian u64.
+    let write_buf = 10u64.to_ne_bytes();
+    assert_eq!(vfs::write(fd, &write_buf), 8, "m37: vfs::write 8 bytes");
+
+    let mut read_buf = [0u8; 8];
+    assert_eq!(vfs::read(fd, &mut read_buf), 8, "m37: vfs::read 8 bytes");
+    let got = u64::from_ne_bytes(read_buf);
+    assert_eq!(got, 10, "m37: vfs::read value = 10");
+    let _ = writeln!(w, "[m37-test] VFS write/read (u64 wire encoding)     PASS");
+
+    // ── epoll integration: EPOLLIN when counter > 0 ───────────────────────
+    assert_eq!(epoll::fd_ready(fd) & epoll::EPOLLIN,  0, "m37: EPOLLIN=0 when empty");
+    assert_ne!(epoll::fd_ready(fd) & epoll::EPOLLOUT, 0, "m37: always EPOLLOUT");
+
+    let write_buf2 = 1u64.to_ne_bytes();
+    vfs::write(fd, &write_buf2);
+    assert_ne!(epoll::fd_ready(fd) & epoll::EPOLLIN, 0, "m37: EPOLLIN=1 when data");
+    let _ = writeln!(w, "[m37-test] epoll fd_ready integration             PASS");
+
+    // ── close cleans up ───────────────────────────────────────────────────
+    vfs::close(fd);             // closes eventfd entry via FileKind::EventFd
+    eventfd::close(sem_id);
+    assert_eq!(eventfd::count(), 0, "m37: all eventfds closed");
+    let _ = writeln!(w, "[m37-test] close + cleanup                        PASS");
+}
+
 /// M36: poll + dup/dup2 self-test.
 fn m36_selftest() {
     use core::fmt::Write as _;

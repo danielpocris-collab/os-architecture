@@ -92,8 +92,9 @@ static NEXT_EPFD: core::sync::atomic::AtomicU32 =
 
 // ── Readiness check ───────────────────────────────────────────────────────
 
-/// Return the current ready event mask for `fd`.
-fn fd_ready(fd: u32) -> u32 {
+/// Return the current ready event mask for `fd` (EPOLLIN / EPOLLOUT bits).
+/// Used by both epoll and `sys_poll`.
+pub fn fd_ready(fd: u32) -> u32 {
     match crate::vfs::get_kind(fd) {
         None => 0,
         Some(kind) => {
@@ -110,6 +111,10 @@ fn fd_ready(fd: u32) -> u32 {
                 }
                 FileKind::TcpListener(id) => {
                     if crate::net::tcp::poll_accept(id) { EPOLLIN } else { 0 }
+                }
+                FileKind::EventFd(id) => {
+                    let r = if crate::eventfd::poll_readable(id) { EPOLLIN } else { 0 };
+                    r | EPOLLOUT
                 }
             }
         }
