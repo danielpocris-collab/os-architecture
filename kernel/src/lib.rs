@@ -19,6 +19,7 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod elf;
+pub mod futex;
 pub mod handle;
 pub mod ipc;
 pub mod mm;
@@ -161,7 +162,22 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m16_selftest();
 
-    drivers::uart::write_str("[kernel] M16 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M17: Pipe — anonymous bidirectional byte channel.
+    // ------------------------------------------------------------------
+    m17_selftest();
+
+    // ------------------------------------------------------------------
+    // M18: Futex — fast userspace mutex primitives.
+    // ------------------------------------------------------------------
+    m18_selftest();
+
+    // ------------------------------------------------------------------
+    // M19: mmap/munmap syscalls — demand-paged anonymous regions.
+    // ------------------------------------------------------------------
+    m19_selftest();
+
+    drivers::uart::write_str("[kernel] M19 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -298,6 +314,91 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M19: mmap/munmap syscall self-test.
+fn m19_selftest() {
+    use core::fmt::Write;
+    use mm::vmm::aspace::AddressSpace;
+    use mm::types::{VirtAddr, PAGE_SIZE};
+
+    let mut w = drivers::uart::Writer;
+
+    // Create an address space, register it as active, call mmap via the
+    // syscall shim, then fault_in the returned VA and verify mapping.
+    let mut aspace = AddressSpace::new().expect("m19: aspace");
+    let va_hint = 0u64; // let kernel choose
+    let len     = 2 * PAGE_SIZE as u64;
+
+    // Register as active aspace so sys_mmap can find it.
+    unsafe { mm::vmm::set_active_aspace(Some(&mut aspace as *mut _)) };
+
+    let mapped_va = syscall::sys_mmap_pub(va_hint, len, 3 /* RW */);
+    assert_ne!(mapped_va, u64::MAX, "m19: sys_mmap failed");
+
+    // Demand-fault both pages in.
+    let va = VirtAddr::new(mapped_va as usize);
+    assert!(aspace.fault_in(va),                               "m19: fault page 0");
+    assert!(aspace.fault_in(VirtAddr::new(va.0 + PAGE_SIZE)), "m19: fault page 1");
+
+    unsafe { mm::vmm::set_active_aspace(None) };
+
+    let _ = writeln!(w, "[m19-test] mmap va={:#x} len={len}  PASS", mapped_va);
+}
+
+/// M18: futex self-test.
+fn m18_selftest() {
+    use core::fmt::Write;
+    use core::sync::atomic::AtomicU32;
+
+    let mut w = drivers::uart::Writer;
+
+    static FVAL: AtomicU32 = AtomicU32::new(42);
+    let addr = &FVAL as *const AtomicU32 as u64;
+
+    // wait() with wrong expected value → EAGAIN (returns false immediately).
+    let spurious = unsafe { futex::wait(addr, 99) };
+    assert!(!spurious, "m18: expected EAGAIN on val mismatch");
+
+    // wake() with no waiters registered → returns 0.
+    let woken = futex::wake(addr, 4);
+    assert_eq!(woken, 0, "m18: wake with no waiters should be 0");
+
+    // wake_all with no waiters → 0.
+    let woken_all = futex::wake_all(addr);
+    assert_eq!(woken_all, 0, "m18: wake_all with no waiters should be 0");
+
+    let _ = writeln!(w, "[m18-test] EAGAIN={} wake_no_waiters={woken}  PASS",
+        !spurious);
+}
+
+/// M17: pipe self-test.
+fn m17_selftest() {
+    use core::fmt::Write;
+    let mut w = drivers::uart::Writer;
+
+    let mut rfd = 0u32;
+    let mut wfd = 0u32;
+    assert!(vfs::pipe(&mut rfd, &mut wfd), "m17: pipe() failed");
+
+    // Write bytes through the write end.
+    let sent = vfs::write(wfd, b"hello");
+    assert_eq!(sent, 5, "m17: write returned {sent}");
+
+    // Read them back from the read end.
+    let mut buf = [0u8; 64];
+    let got = vfs::read(rfd, &mut buf);
+    assert_eq!(got, 5, "m17: read returned {got}");
+    assert_eq!(&buf[..5], b"hello", "m17: data mismatch");
+
+    // Cannot write to the read end.
+    let err = vfs::write(rfd, b"x");
+    assert_eq!(err, -9, "m17: write to read end should be EBADF");
+
+    vfs::close(rfd);
+    vfs::close(wfd);
+
+    let _ = writeln!(w, "[m17-test] pipe rfd={rfd} wfd={wfd}  PASS");
 }
 
 /// M16: timer sleep queue self-test.

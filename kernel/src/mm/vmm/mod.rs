@@ -36,6 +36,14 @@ impl<T> CpuLocal<T> {
 
 static ACTIVE_ASPACE: CpuLocal<Option<*mut aspace::AddressSpace>> = CpuLocal::new(None);
 
+/// Return a raw pointer to the active address space slot (for syscall use).
+///
+/// # Safety
+/// Caller must not hold this across a context switch.
+pub unsafe fn active_aspace() -> *const Option<*mut aspace::AddressSpace> {
+    unsafe { ACTIVE_ASPACE.get() as *const _ }
+}
+
 /// Set the address space that the #PF handler will use for demand paging.
 ///
 /// # Safety
