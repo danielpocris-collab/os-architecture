@@ -103,8 +103,8 @@ fn fd_ready(fd: u32) -> u32 {
                 FileKind::Chan(id) | FileKind::PipeRead(id) => {
                     if crate::ipc::poll_readable(id) { EPOLLIN } else { 0 }
                 }
-                // AXFS files are always readable/writable (no blocking I/O).
-                FileKind::Axfs(_) => EPOLLIN | EPOLLOUT,
+                // AXFS files and directories are always ready (no blocking I/O).
+                FileKind::Axfs(_) | FileKind::Dir(_) => EPOLLIN | EPOLLOUT,
             }
         }
     }

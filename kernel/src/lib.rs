@@ -257,7 +257,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m33_selftest();
 
-    drivers::uart::write_str("[kernel] M33 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M34: AXFS directories — mkdir, rmdir, opendir, readdir, paths.
+    // ------------------------------------------------------------------
+    m34_selftest();
+
+    drivers::uart::write_str("[kernel] M34 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -397,6 +402,75 @@ unsafe fn m8_init_and_test() {
 }
 
 /// M29: TLS self-test.
+/// M34: AXFS directories self-test.
+fn m34_selftest() {
+    use core::fmt::Write as _;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── mkdir + lookup_dir ────────────────────────────────────────────────
+    let etc = fs::mkdir(b"/etc").expect("m34: mkdir /etc");
+    let boot = fs::mkdir(b"/boot").expect("m34: mkdir /boot");
+    assert_ne!(etc, boot, "m34: dirs have distinct ids");
+    assert_eq!(fs::dir_count(), 2, "m34: two dirs");
+    assert_eq!(fs::lookup_dir(b"/etc"), Some(etc),  "m34: lookup /etc");
+    assert_eq!(fs::lookup_dir(b"/boot"), Some(boot), "m34: lookup /boot");
+    let _ = writeln!(w, "[m34-test] mkdir + lookup_dir                     PASS");
+
+    // ── nested directory ──────────────────────────────────────────────────
+    let etc_net = fs::mkdir(b"/etc/network").expect("m34: mkdir /etc/network");
+    assert_eq!(fs::dir_count(), 3, "m34: three dirs");
+    assert_eq!(fs::lookup_dir(b"/etc/network"), Some(etc_net), "m34: nested lookup");
+    let _ = writeln!(w, "[m34-test] nested mkdir + lookup                  PASS");
+
+    // ── create + lookup files in directories ──────────────────────────────
+    let fid1 = fs::create(b"/etc/hostname", 256).expect("m34: create /etc/hostname");
+    fs::write_at(fid1, 0, b"axon-dev");
+    let fid2 = fs::create(b"/boot/kernel.elf", 1024).expect("m34: create /boot/kernel.elf");
+    fs::write_at(fid2, 0, b"ELF");
+    assert_eq!(fs::lookup(b"/etc/hostname"),  Some(fid1), "m34: lookup /etc/hostname");
+    assert_eq!(fs::lookup(b"/boot/kernel.elf"), Some(fid2), "m34: lookup /boot/kernel.elf");
+    let _ = writeln!(w, "[m34-test] create + lookup by path                PASS");
+
+    // ── list_dir ──────────────────────────────────────────────────────────
+    // /etc should contain: dir "network", file "hostname"
+    let root_items = fs::list_dir(fs::ROOT_DIR);
+    assert_eq!(root_items.len(), 2, "m34: root has 2 entries (etc, boot)");
+
+    let etc_items = fs::list_dir(etc);
+    assert_eq!(etc_items.len(), 2, "m34: /etc has 2 entries");
+    let has_network = etc_items.iter().any(|i| i.is_dir  && &i.name[..i.nlen] == b"network");
+    let has_host    = etc_items.iter().any(|i| !i.is_dir && &i.name[..i.nlen] == b"hostname");
+    assert!(has_network, "m34: /etc contains dir 'network'");
+    assert!(has_host,    "m34: /etc contains file 'hostname'");
+    let _ = writeln!(w, "[m34-test] list_dir                               PASS");
+
+    // ── opendir + read through VFS ────────────────────────────────────────
+    let dir_fd = vfs::open_dir(etc) as u32;
+    let mut dbuf = [0u8; 256];
+    let n = vfs::read(dir_fd, &mut dbuf);
+    assert!(n > 0, "m34: read dir fd returned bytes");
+    // First record should be a dir ('d') or file ('f') entry.
+    assert!(dbuf[0] == b'd' || dbuf[0] == b'f', "m34: dir entry type byte");
+    vfs::close(dir_fd);
+    let _ = writeln!(w, "[m34-test] opendir + read entries via VFS         PASS");
+
+    // ── rmdir (empty) ─────────────────────────────────────────────────────
+    assert!(!fs::rmdir(b"/etc"), "m34: rmdir non-empty /etc fails");
+    assert!(fs::rmdir(b"/etc/network"), "m34: rmdir empty /etc/network");
+    assert_eq!(fs::dir_count(), 2, "m34: two dirs after rmdir");
+    let _ = writeln!(w, "[m34-test] rmdir empty/non-empty                  PASS");
+
+    // ── unlink by path + cleanup ──────────────────────────────────────────
+    assert!(fs::unlink(b"/etc/hostname"),   "m34: unlink /etc/hostname");
+    assert!(fs::unlink(b"/boot/kernel.elf"), "m34: unlink /boot/kernel.elf");
+    assert!(fs::rmdir(b"/etc"),  "m34: rmdir /etc after empty");
+    assert!(fs::rmdir(b"/boot"), "m34: rmdir /boot after empty");
+    assert_eq!(fs::count(),     0, "m34: no files remain");
+    assert_eq!(fs::dir_count(), 0, "m34: no dirs remain");
+    let _ = writeln!(w, "[m34-test] unlink by path + cleanup               PASS");
+}
+
 /// M33: lseek + ftruncate self-test.
 fn m33_selftest() {
     use core::fmt::Write as _;

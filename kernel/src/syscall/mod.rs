@@ -58,6 +58,10 @@ pub const SYS_FS_UNLINK:     u64 = 513; // fs_unlink(name_ptr, name_len)
 pub const SYS_FSTAT:         u64 =   5; // fstat(fd) → file size in bytes
 pub const SYS_LSEEK:         u64 =   8; // lseek(fd, offset_i64, whence) → new offset
 pub const SYS_FTRUNCATE:     u64 =  77; // ftruncate(fd, len)
+pub const SYS_FS_MKDIR:      u64 = 514; // fs_mkdir(path_ptr, path_len)
+pub const SYS_FS_RMDIR:      u64 = 515; // fs_rmdir(path_ptr, path_len)
+pub const SYS_FS_OPENDIR:    u64 = 516; // fs_opendir(path_ptr, path_len) → fd
+pub const SYS_FS_READDIR:    u64 = 517; // fs_readdir(dir_fd, buf_ptr, buf_len) → bytes
 
 // futex op codes
 pub const FUTEX_WAIT: u64 = 0;
@@ -104,6 +108,10 @@ pub extern "C" fn syscall_dispatch(nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
         SYS_FSTAT         => sys_fstat(a0),
         SYS_LSEEK         => sys_lseek(a0, a1, a2),
         SYS_FTRUNCATE     => sys_ftruncate(a0, a1),
+        SYS_FS_MKDIR      => sys_fs_mkdir(a0, a1),
+        SYS_FS_RMDIR      => sys_fs_rmdir(a0, a1),
+        SYS_FS_OPENDIR    => sys_fs_opendir(a0, a1),
+        SYS_FS_READDIR    => sys_fs_readdir(a0, a1, a2),
         _                 => u64::MAX, // -ENOSYS
     }
 }
@@ -589,6 +597,73 @@ fn sys_fstat(fd: u64) -> u64 {
         }
         _ => u64::MAX,
     }
+}
+
+// ── M34: directories ─────────────────────────────────────────────────────
+
+fn read_path<'a>(name_ptr: u64, name_len: u64, buf: &'a mut [u8; crate::fs::MAX_NAME])
+    -> Option<&'a [u8]>
+{
+    let len = name_len as usize;
+    if len == 0 || len > crate::fs::MAX_NAME { return None; }
+    if !unsafe { crate::security::copy_from_user(&mut buf[..len], name_ptr) } { return None; }
+    Some(&buf[..len])
+}
+
+fn sys_fs_mkdir(path_ptr: u64, path_len: u64) -> u64 {
+    let mut buf = [0u8; crate::fs::MAX_NAME];
+    match read_path(path_ptr, path_len, &mut buf)
+        .and_then(|p| crate::fs::mkdir(p))
+    {
+        Some(_) => 0,
+        None    => u64::MAX,
+    }
+}
+
+fn sys_fs_rmdir(path_ptr: u64, path_len: u64) -> u64 {
+    let mut buf = [0u8; crate::fs::MAX_NAME];
+    match read_path(path_ptr, path_len, &mut buf) {
+        Some(p) if crate::fs::rmdir(p) => 0,
+        _ => u64::MAX,
+    }
+}
+
+fn sys_fs_opendir(path_ptr: u64, path_len: u64) -> u64 {
+    let mut buf = [0u8; crate::fs::MAX_NAME];
+    let did = match read_path(path_ptr, path_len, &mut buf)
+        .and_then(|p| crate::fs::lookup_dir(p))
+    {
+        Some(d) => d,
+        None    => return u64::MAX,
+    };
+    let fd = crate::vfs::open_dir(did);
+    if fd < 0 { u64::MAX } else { fd as u64 }
+}
+
+/// fs_readdir(dir_fd, buf_ptr, buf_len) — read directory entries into user buffer.
+///
+/// Entry wire format: `[type: u8 ('d'|'f')][nlen: u8][name: nlen bytes]`
+/// A final byte of `0` signals end-of-directory.
+fn sys_fs_readdir(dir_fd: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    let kind = match crate::vfs::get_kind(dir_fd as u32) {
+        Some(k) => k,
+        None    => return u64::MAX,
+    };
+    let did = match kind {
+        crate::vfs::FileKind::Dir(d) => d,
+        _ => return u64::MAX,
+    };
+    let items = crate::fs::list_dir(did);
+    let mut serial: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    for item in &items {
+        serial.push(if item.is_dir { b'd' } else { b'f' });
+        serial.push(item.nlen as u8);
+        serial.extend_from_slice(&item.name[..item.nlen]);
+    }
+    serial.push(0);
+    let n = (buf_len as usize).min(serial.len());
+    if !unsafe { crate::security::copy_to_user(buf_ptr, &serial[..n]) } { return u64::MAX; }
+    n as u64
 }
 
 // ── M33: lseek + ftruncate ────────────────────────────────────────────────

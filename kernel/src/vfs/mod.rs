@@ -20,6 +20,8 @@ pub enum FileKind {
     PipeWrite(ChanId),
     /// An open AXFS file.  `offset` lives in `File` (not here, since FileKind is Copy).
     Axfs(crate::fs::FileId),
+    /// An open AXFS directory.  `offset` is the readdir cursor (item index).
+    Dir(crate::fs::DirId),
 }
 
 struct File {
@@ -87,6 +89,14 @@ pub fn open_chan(id: ChanId) -> i32 {
     }
 }
 
+/// Open an AXFS directory by its `DirId`.  Returns the new fd or -1.
+pub fn open_dir(id: crate::fs::DirId) -> i32 {
+    match alloc_fd(&mut FD_TABLE.lock(), FileKind::Dir(id)) {
+        Some(fd) => fd as i32,
+        None     => -1,
+    }
+}
+
 /// Open an AXFS file by its `FileId`.  Returns the new fd or -1.
 pub fn open_axfs(id: crate::fs::FileId) -> i32 {
     match alloc_fd(&mut FD_TABLE.lock(), FileKind::Axfs(id)) {
@@ -147,6 +157,7 @@ pub fn write(fd: u32, buf: &[u8]) -> isize {
             file.offset += n;
             n as isize
         }
+        FileKind::Dir(_) => -9, // EISDIR
     }).unwrap_or(-9)
 }
 
@@ -169,6 +180,25 @@ pub fn read(fd: u32, buf: &mut [u8]) -> isize {
             file.offset += n;
             n as isize
         }
+        // Reading a Dir fd serialises entries: [is_dir:u8][nlen:u8][name…]
+        // offset tracks bytes already consumed from the serialised stream.
+        FileKind::Dir(did) => {
+            let items = crate::fs::list_dir(did);
+            // Serialise all items into a temporary buffer.
+            let mut serial: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+            for item in &items {
+                serial.push(if item.is_dir { b'd' } else { b'f' });
+                serial.push(item.nlen as u8);
+                serial.extend_from_slice(&item.name[..item.nlen]);
+            }
+            serial.push(0); // terminating zero-length record
+            let start = file.offset.min(serial.len());
+            let available = &serial[start..];
+            let n = buf.len().min(available.len());
+            buf[..n].copy_from_slice(&available[..n]);
+            file.offset += n;
+            n as isize
+        }
     }).unwrap_or(-9)
 }
 
@@ -187,7 +217,7 @@ pub fn try_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
             file.offset += n;
             Some(n)
         }
-        _ => None,
+        _ => None, // Uart, Chan, PipeWrite, Dir
     }).flatten()
 }
 
@@ -202,7 +232,7 @@ pub const SEEK_END: u32 = 2; // offset relative to EOF
 /// or resulting offset would be negative).
 pub fn seek(fd: u32, offset: i64, whence: u32) -> Option<u64> {
     with_fd(fd, |file| {
-        let FileKind::Axfs(id) = file.kind else { return None };
+        let FileKind::Axfs(id) = file.kind else { return None }; // Dir not seekable
         let eof = crate::fs::file_size(id).unwrap_or(0) as i64;
         let base: i64 = match whence {
             SEEK_SET => 0,
