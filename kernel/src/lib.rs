@@ -32,6 +32,7 @@ pub mod process;
 pub mod sched;
 pub mod syscall;
 pub mod time;
+pub mod tls;
 pub mod vfs;
 pub mod vmo;
 
@@ -227,7 +228,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m28_selftest();
 
-    drivers::uart::write_str("[kernel] M28 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M29: Thread-local storage — per-task FS.base + slot API.
+    // ------------------------------------------------------------------
+    m29_selftest();
+
+    drivers::uart::write_str("[kernel] M29 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -364,6 +370,44 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M29: TLS self-test.
+fn m29_selftest() {
+    use core::fmt::Write as _;
+    use tls::TlsBlock;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── Direct (non-FS) slot access ────────────────────────────────────────
+    let mut block = TlsBlock::new();
+    assert_eq!(block.self_ptr, &*block as *const _ as *mut _, "m29: self_ptr");
+
+    tls::direct_set(&mut block, 0, 0xDEAD_CAFE_u64);
+    tls::direct_set(&mut block, 7, 42u64);
+    assert_eq!(tls::direct_get(&block, 0), 0xDEAD_CAFE_u64, "m29: slot 0");
+    assert_eq!(tls::direct_get(&block, 7), 42u64,            "m29: slot 7");
+    // Out-of-range slot returns 0 and writes are silently ignored.
+    assert_eq!(tls::direct_get(&block, 16), 0, "m29: OOB slot returns 0");
+
+    // ── FS.base + RDMSR/WRMSR round-trip ─────────────────────────────────
+    // Save the current FS.base so we can restore it afterward.
+    let orig_fsbase = unsafe { tls::read_fsbase() };
+
+    // Point FS.base at our block.
+    unsafe { tls::activate(&block) };
+    let got_base = unsafe { tls::read_fsbase() };
+    assert_eq!(got_base, block.as_fsbase(), "m29: FS.base after activate");
+
+    // Inline asm slot access through FS.
+    unsafe { tls::set_slot(3, 0x1234_5678_u64) };
+    let got_slot = unsafe { tls::get_slot(3) };
+    assert_eq!(got_slot, 0x1234_5678_u64, "m29: FS-based set/get slot 3");
+
+    // Restore FS.base so the rest of the kernel continues to work.
+    unsafe { tls::write_fsbase(orig_fsbase) };
+
+    let _ = writeln!(w, "[m29-test] TLS block slots + FS.base round-trip  PASS");
 }
 
 /// M28: network stack self-test.
