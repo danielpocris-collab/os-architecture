@@ -23,6 +23,7 @@ pub mod epoll;
 pub mod futex;
 pub mod handle;
 pub mod ipc;
+pub mod klog;
 pub mod mm;
 pub mod panic;
 pub mod process;
@@ -204,7 +205,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m24_selftest();
 
-    drivers::uart::write_str("[kernel] M24 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M25: Kernel event log — lock-free ring buffer trace facility.
+    // ------------------------------------------------------------------
+    m25_selftest();
+
+    drivers::uart::write_str("[kernel] M25 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -341,6 +347,50 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M25: kernel event log self-test.
+fn m25_selftest() {
+    use core::fmt::Write as _;
+    use klog::{Level, Slot, MSG_LEN};
+
+    let mut w = drivers::uart::Writer;
+
+    // Drain any prior log entries so available() starts at 0.
+    klog::drain();
+    assert_eq!(klog::available(), 0, "m25: ring not empty after drain");
+
+    // Write several entries.
+    klog::info(b"boot complete");
+    klog::warn(b"low memory");
+    klog::error(b"fault at 0xdeadbeef");
+    assert_eq!(klog::available(), 3, "m25: expected 3 available");
+
+    // Read them back.
+    let mut slots = [Slot { level: 0, len: 0, _pad: [0; 2], seq: 0, msg: [0; MSG_LEN] }; 8];
+    let n = klog::read(&mut slots);
+    assert_eq!(n, 3, "m25: read returned {n}");
+    assert_eq!(slots[0].level, Level::Info  as u8, "m25: slot0 level");
+    assert_eq!(slots[1].level, Level::Warn  as u8, "m25: slot1 level");
+    assert_eq!(slots[2].level, Level::Error as u8, "m25: slot2 level");
+    assert_eq!(&slots[0].msg[..slots[0].len as usize], b"boot complete",       "m25: slot0 msg");
+    assert_eq!(&slots[1].msg[..slots[1].len as usize], b"low memory",          "m25: slot1 msg");
+    assert_eq!(&slots[2].msg[..slots[2].len as usize], b"fault at 0xdeadbeef", "m25: slot2 msg");
+
+    // Ring should be empty after reading all entries.
+    assert_eq!(klog::available(), 0, "m25: ring not empty after full read");
+
+    // Overrun test: write RING_SIZE+4 entries; ring stays bounded.
+    for i in 0..klog::RING_SIZE + 4 {
+        let _ = i; // silence warning
+        klog::trace(b"x");
+    }
+    // available() should be capped at RING_SIZE.
+    let avail = klog::available();
+    assert!(avail <= klog::RING_SIZE, "m25: overrun: avail={avail} > RING_SIZE");
+    klog::drain();
+
+    let _ = writeln!(w, "[m25-test] klog ring  PASS  (seq={n} overrun_avail={avail})");
 }
 
 /// M24: capability delegation self-test.
