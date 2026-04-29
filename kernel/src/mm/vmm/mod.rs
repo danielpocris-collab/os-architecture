@@ -19,6 +19,52 @@ pub mod aspace;
 pub mod pgtable;
 
 use core::fmt::Write as _;
+use core::cell::UnsafeCell;
+
+// ── Active address space for demand paging ────────────────────────────────
+//
+// Single-CPU: set by the scheduler before switching to a user task.
+// The #PF handler reads this to call fault_in().
+
+struct CpuLocal<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for CpuLocal<T> {}
+impl<T> CpuLocal<T> {
+    const fn new(v: T) -> Self { Self(UnsafeCell::new(v)) }
+    // SAFETY: caller must guarantee single-CPU or IRQs-off exclusion.
+    unsafe fn get(&self) -> &mut T { unsafe { &mut *self.0.get() } }
+}
+
+static ACTIVE_ASPACE: CpuLocal<Option<*mut aspace::AddressSpace>> = CpuLocal::new(None);
+
+/// Set the address space that the #PF handler will use for demand paging.
+///
+/// # Safety
+/// `ptr` must remain valid until the next call to `set_active_aspace(None)`.
+/// Must be called with IRQs disabled or single-CPU guarantee.
+pub unsafe fn set_active_aspace(ptr: Option<*mut aspace::AddressSpace>) {
+    unsafe { *ACTIVE_ASPACE.get() = ptr };
+}
+
+/// Page-fault handler called from the IDT dispatcher.
+///
+/// Attempts to satisfy a demand-paging fault at `cr2`.
+/// Returns `true` if the fault was resolved, `false` if it should panic.
+pub fn handle_page_fault(cr2: u64) -> bool {
+    let va = crate::mm::types::VirtAddr::new(cr2 as usize);
+    // Only handle user-space faults (va < KERNEL_VBASE).
+    if va.0 >= crate::KERNEL_VBASE { return false; }
+    // SAFETY: single-CPU; ACTIVE_ASPACE is only written with IRQs disabled.
+    let asp_ptr = unsafe { *ACTIVE_ASPACE.get() };
+    match asp_ptr {
+        None => false,
+        Some(ptr) => {
+            // SAFETY: ptr is valid per set_active_aspace contract.
+            let asp = unsafe { &mut *ptr };
+            asp.fault_in(va)
+        }
+    }
+}
+
 
 use pgtable::{current_pml4, flush_all, flush_page, map_page, translate};
 

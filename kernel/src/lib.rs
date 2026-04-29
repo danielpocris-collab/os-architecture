@@ -22,6 +22,7 @@ pub mod elf;
 pub mod ipc;
 pub mod mm;
 pub mod panic;
+pub mod process;
 pub mod sched;
 pub mod syscall;
 pub mod time;
@@ -139,7 +140,17 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m12_selftest();
 
-    drivers::uart::write_str("[kernel] M12 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M13: Process lifecycle — pid, exit codes, wait, signals.
+    // ------------------------------------------------------------------
+    m13_selftest();
+
+    // ------------------------------------------------------------------
+    // M14: Demand paging — anonymous VMAs, page-fault allocation.
+    // ------------------------------------------------------------------
+    m14_selftest();
+
+    drivers::uart::write_str("[kernel] M14 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -276,6 +287,66 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M14: demand-paging self-test.
+fn m14_selftest() {
+    use core::fmt::Write;
+    use mm::vmm::aspace::AddressSpace;
+    use mm::types::{MapFlags, Prot, VirtAddr, PAGE_SIZE};
+
+    let mut w = drivers::uart::Writer;
+
+    // Create a fresh address space with one anonymous VMA (2 pages).
+    let mut aspace = AddressSpace::new().expect("m14: AddressSpace::new");
+    let va = VirtAddr::new(0x0010_0000);
+    aspace.mmap_anon(va, 2 * PAGE_SIZE, Prot::RW, MapFlags::USER);
+
+    // Manually trigger fault_in for each page.
+    assert!(aspace.fault_in(va),                              "m14: fault_in page 0");
+    assert!(aspace.fault_in(VirtAddr::new(va.0 + PAGE_SIZE)), "m14: fault_in page 1");
+
+    // The pages are now mapped into aspace.pml4.  Verify via translate.
+    let pml4 = aspace.pml4_phys();
+    let pa0 = unsafe { mm::vmm::pgtable::translate(pml4, va) };
+    assert!(pa0.is_some(), "m14: page 0 not mapped after fault_in");
+
+    let _ = writeln!(w, "[m14-test] anon VMA fault_in: page0={:#x}  PASS",
+        pa0.unwrap().0);
+}
+
+/// M13: process lifecycle self-test.
+fn m13_selftest() {
+    use core::fmt::Write;
+
+    let mut w = drivers::uart::Writer;
+
+    // Create parent + child process entries.
+    let parent_pid = process::create(0);
+    let child_pid  = process::create(parent_pid);
+
+    // Signal delivery: send SIGTERM to child (sets pending bit).
+    process::kill(child_pid, process::SIGTERM);
+    let sig = process::poll_signal(child_pid);
+    assert_eq!(sig, process::SIGTERM, "m13: poll_signal got {sig}, want SIGTERM");
+
+    // Exit child and verify parent's wait() returns the code.
+    // We can't actually block here (no second task) so we pre-exit
+    // the child then verify wait() returns immediately.
+    process::exit(child_pid, 42);
+    let code = process::wait(child_pid);
+    assert_eq!(code, 42, "m13: wait() returned {code}, want 42");
+
+    // SIGKILL should turn a live process into a zombie immediately.
+    let victim = process::create(parent_pid);
+    process::kill(victim, process::SIGKILL);
+    // wait() should now return -1 (SIGKILL exit code).
+    let kcode = process::wait(victim);
+    assert_eq!(kcode, -1, "m13: SIGKILL exit code {kcode}");
+
+    process::exit(parent_pid, 0);
+
+    let _ = writeln!(w, "[m13-test] pid={parent_pid} child={child_pid}  PASS");
 }
 
 /// M12: VFS self-test.

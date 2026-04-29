@@ -288,10 +288,14 @@ pub extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
             // #PF — Page Fault.
             let cr2: u64;
             unsafe { core::arch::asm!("mov {0}, cr2", out(reg) cr2, options(nomem, nostack)) };
+            // Attempt demand-paging via the active address space.
+            if crate::mm::vmm::handle_page_fault(cr2) {
+                return; // resolved — resume the faulting instruction
+            }
             let _ = writeln!(w,
                 "[idt] #PF  cr2={:#x}  err={:#x}  rip={:#x}",
                 cr2, frame.error, frame.rip);
-            panic!("page fault");
+            panic!("unhandled page fault");
         }
         32..=47 => {
             // PIC hardware IRQ.
