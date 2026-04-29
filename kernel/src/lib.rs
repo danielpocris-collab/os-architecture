@@ -177,7 +177,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m19_selftest();
 
-    drivers::uart::write_str("[kernel] M19 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M20: Slab allocator — fixed-size object caches backed by PMM.
+    // ------------------------------------------------------------------
+    m20_selftest();
+
+    drivers::uart::write_str("[kernel] M20 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -314,6 +319,44 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M20: slab allocator self-test.
+fn m20_selftest() {
+    use core::fmt::Write;
+    use mm::slab::SlabCache;
+
+    let mut w = drivers::uart::Writer;
+
+    // ── Cache for u64 ─────────────────────────────────────────────────────
+    static U64_CACHE: SlabCache<u64> = SlabCache::new();
+
+    let p0 = U64_CACHE.alloc_init(0xDEAD_BEEF_u64).expect("m20: alloc u64 #0");
+    let p1 = U64_CACHE.alloc_init(0xCAFE_BABE_u64).expect("m20: alloc u64 #1");
+    assert_eq!(unsafe { *p0 }, 0xDEAD_BEEF_u64, "m20: u64[0] mismatch");
+    assert_eq!(unsafe { *p1 }, 0xCAFE_BABE_u64, "m20: u64[1] mismatch");
+    assert_eq!(U64_CACHE.live_count(), 2, "m20: live_count should be 2");
+
+    unsafe { U64_CACHE.free(p0) };
+    unsafe { U64_CACHE.free(p1) };
+    assert_eq!(U64_CACHE.live_count(), 0, "m20: live_count should be 0 after free");
+
+    // reclaim() should return the empty slab page to PMM.
+    U64_CACHE.reclaim();
+
+    // ── Cache for a larger struct ─────────────────────────────────────────
+    #[repr(C)]
+    struct Chunk { data: [u8; 128] }
+    static CHUNK_CACHE: SlabCache<Chunk> = SlabCache::new();
+
+    let c0 = CHUNK_CACHE.alloc().expect("m20: alloc Chunk");
+    unsafe { (*c0).data[0] = 0xAB };
+    assert_eq!(unsafe { (*c0).data[0] }, 0xAB, "m20: chunk data mismatch");
+    assert_eq!(CHUNK_CACHE.live_count(), 1, "m20: chunk live_count should be 1");
+    unsafe { CHUNK_CACHE.free(c0) };
+    CHUNK_CACHE.reclaim();
+
+    let _ = writeln!(w, "[m20-test] slab allocator  PASS");
 }
 
 /// M19: mmap/munmap syscall self-test.
