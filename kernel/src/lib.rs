@@ -26,6 +26,7 @@ pub mod handle;
 pub mod ipc;
 pub mod klog;
 pub mod mm;
+pub mod net;
 pub mod panic;
 pub mod process;
 pub mod sched;
@@ -221,7 +222,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m27_selftest();
 
-    drivers::uart::write_str("[kernel] M27 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M28: Network stack — loopback UDP sockets.
+    // ------------------------------------------------------------------
+    m28_selftest();
+
+    drivers::uart::write_str("[kernel] M28 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -358,6 +364,47 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M28: network stack self-test.
+fn m28_selftest() {
+    use core::fmt::Write as _;
+    use net::{Ipv4Addr, Proto};
+
+    let mut w = drivers::uart::Writer;
+
+    // Open two sockets.
+    let s1 = net::open(Proto::Udp).expect("m28: open s1");
+    let s2 = net::open(Proto::Udp).expect("m28: open s2");
+
+    assert!(net::bind(s1, 8001), "m28: bind s1");
+    assert!(net::bind(s2, 8002), "m28: bind s2");
+    assert!(!net::bind(s1, 8001), "m28: re-bind same port should fail");
+
+    // s1 sends to s2.
+    let ok = net::send_to(s1, Ipv4Addr::LOOPBACK, 8002, b"hello net");
+    assert!(ok, "m28: send_to failed");
+    assert_eq!(net::queue_len(), 1, "m28: queue should have 1 datagram");
+    assert!(net::poll_recv(s2), "m28: s2 should have data");
+
+    let mut buf = [0u8; 64];
+    let (src_ip, src_port, len) = net::recv_from(s2, &mut buf).expect("m28: recv_from");
+    assert_eq!(len, 9, "m28: recv len");
+    assert_eq!(&buf[..len], b"hello net", "m28: recv data");
+    assert_eq!(src_ip, Ipv4Addr::LOOPBACK, "m28: src_ip");
+    assert_eq!(src_port, 8001, "m28: src_port");
+    assert_eq!(net::queue_len(), 0, "m28: queue empty after recv");
+
+    // Non-loopback send must fail.
+    let bad = net::send_to(s1, Ipv4Addr([8, 8, 8, 8]), 53, b"dns");
+    assert!(!bad, "m28: non-loopback send should fail");
+
+    // Close sockets.
+    net::close(s1);
+    net::close(s2);
+    assert_eq!(net::socket_count(), 0, "m28: sockets should be 0 after close");
+
+    let _ = writeln!(w, "[m28-test] UDP loopback send/recv  PASS");
 }
 
 /// M27: in-memory filesystem self-test.
