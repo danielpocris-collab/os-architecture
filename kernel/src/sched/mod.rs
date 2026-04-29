@@ -1,7 +1,9 @@
-//! Kernel cooperative scheduler — M7/M9 scope.
+//! Kernel scheduler — M7/M9/M10 scope.
 //!
-//! Single-CPU, cooperative (explicit yield). Tasks are round-robin.
-//! Preemptive scheduling (timer-driven quantum) is a future milestone.
+//! M7:  cooperative (explicit yield), round-robin.
+//! M9:  per-task address spaces, CR3 switching on context switch.
+//! M10: preemptive — timer_tick() fires from PIT IRQ0 every 1 ms;
+//!      each task gets QUANTUM_MS time-slices before forced preemption.
 //!
 //! # Usage
 //! ```
@@ -13,10 +15,16 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 use crate::mm::types::PhysAddr;
+
+/// Time-slice length in PIT ticks (1 tick = 1 ms at 1000 Hz).
+const QUANTUM_MS: u32 = 10;
+
+/// Ticks remaining in the current task's quantum.
+static QUANTUM_REMAIN: AtomicU32 = AtomicU32::new(QUANTUM_MS);
 
 // ── Single-CPU cell ───────────────────────────────────────────────────────
 // Safe to make Sync because all accesses disable IRQs first (single CPU).
@@ -322,6 +330,9 @@ pub fn yield_now() {
         unsafe { crate::mm::vmm::pgtable::flush_all(pml4) };
     }
 
+    // Fresh quantum for the incoming task.
+    QUANTUM_REMAIN.store(QUANTUM_MS, Ordering::Relaxed);
+
     // IRQs are still disabled here; switch_to will re-enable them on the
     // other side when restore_irqs fires after the next yield in that task.
     unsafe { switch_to(from_ptr, to_ptr) };
@@ -392,9 +403,22 @@ fn task_entry_addr() -> u64 {
     addr
 }
 
-// ── Self-test ─────────────────────────────────────────────────────────────
+/// Called from the PIT IRQ0 handler every 1 ms.
+///
+/// Decrements the current task's quantum; when it reaches zero, performs a
+/// forced preemption by calling `yield_now`.  Since this runs in IRQ context
+/// with a proper kernel stack and interrupts disabled (interrupt gate), the
+/// `switch_to` inside `yield_now` is safe.
+#[inline]
+pub fn timer_tick() {
+    let prev = QUANTUM_REMAIN.fetch_sub(1, Ordering::Relaxed);
+    if prev <= 1 {
+        QUANTUM_REMAIN.store(QUANTUM_MS, Ordering::Relaxed);
+        yield_now();
+    }
+}
 
-use core::sync::atomic::AtomicU32;
+// ── Self-test ─────────────────────────────────────────────────────────────
 
 static TEST_A_COUNT: AtomicU32 = AtomicU32::new(0);
 static TEST_B_COUNT: AtomicU32 = AtomicU32::new(0);

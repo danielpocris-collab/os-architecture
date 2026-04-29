@@ -122,7 +122,12 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m9_selftest();
 
-    drivers::uart::write_str("[kernel] M9 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M10: Preemptive scheduler (timer-driven quantum).
+    // ------------------------------------------------------------------
+    m10_selftest();
+
+    drivers::uart::write_str("[kernel] M10 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -259,6 +264,56 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M10: preemptive scheduler self-test.
+///
+/// Spawns two tasks that never voluntarily yield.  They each increment an
+/// atomic counter in a tight loop for a fixed number of iterations.  Because
+/// they never call yield_now(), forward progress for *both* can only happen
+/// if the timer preempts them.  After waiting long enough (via ticks()), we
+/// verify both tasks ran.
+fn m10_selftest() {
+    use core::fmt::Write;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use time::ticks;
+
+    let mut w = drivers::uart::Writer;
+
+    static PA: AtomicU32 = AtomicU32::new(0);
+    static PB: AtomicU32 = AtomicU32::new(0);
+    static DONE_A: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    static DONE_B: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    fn preempt_a() {
+        for _ in 0..50_000u32 { PA.fetch_add(1, Ordering::Relaxed); }
+        DONE_A.store(true, Ordering::Release);
+    }
+    fn preempt_b() {
+        for _ in 0..50_000u32 { PB.fetch_add(1, Ordering::Relaxed); }
+        DONE_B.store(true, Ordering::Release);
+    }
+
+    // Re-init the scheduler with a fresh state for this test.
+    unsafe { sched::init() };
+    sched::spawn("preempt_a", preempt_a);
+    sched::spawn("preempt_b", preempt_b);
+
+    // Yield into the scheduler; it will preempt tasks via timer.
+    // Wait up to 500 ms (500 ticks) for both tasks to finish.
+    let deadline = ticks() + 500;
+    loop {
+        sched::yield_now();
+        if DONE_A.load(Ordering::Acquire) && DONE_B.load(Ordering::Acquire) { break; }
+        if ticks() >= deadline { break; }
+    }
+
+    let a = PA.load(Ordering::Relaxed);
+    let b = PB.load(Ordering::Relaxed);
+    assert_eq!(a, 50_000, "m10: preempt_a ran {a}/50000 iters");
+    assert_eq!(b, 50_000, "m10: preempt_b ran {b}/50000 iters");
+
+    let _ = writeln!(w, "[m10-test] preempt_a={a}  preempt_b={b}  PASS");
 }
 
 /// M9: address space + ELF loader self-test.

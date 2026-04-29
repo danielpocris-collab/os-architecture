@@ -310,8 +310,11 @@ pub extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
 
 fn dispatch_irq(irq: u8) {
     match irq {
-        0 => crate::time::tick(),   // PIT timer → monotonic clock
-        _  => {}                     // other IRQs silently ignored for now
+        0 => {
+            crate::time::tick();        // advance monotonic clock
+            crate::sched::timer_tick(); // preemptive quantum accounting
+        }
+        _ => {}
     }
 }
 
