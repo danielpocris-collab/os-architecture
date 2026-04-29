@@ -44,6 +44,8 @@ impl<T> CpuLocal<T> {
 pub enum State {
     Runnable,
     Running,
+    /// Waiting for an IPC message or other event; will be woken by `wake()`.
+    Blocked,
     Dead,
 }
 
@@ -299,18 +301,35 @@ pub fn yield_now() {
             return;
         }
 
-        // Round-robin: find next runnable task (skip current, skip Dead).
+        // Round-robin: find next Runnable task (skip Dead and Blocked).
         let old = sched.current;
         let mut next = (old + 1) % len;
         let mut found = false;
         for _ in 0..len {
-            if sched.tasks[next].state == State::Runnable || next == old {
+            if sched.tasks[next].state == State::Runnable {
                 found = true;
                 break;
             }
             next = (next + 1) % len;
         }
-        if !found || next == old {
+        if !found {
+            // No runnable peer — stay on current task (or spin on idle).
+            if sched.tasks[old].state == State::Running {
+                // Current task is still runnable (just a yield hint); stay.
+                restore_irqs(flags);
+                return;
+            }
+            // Current was blocked/dead; nothing to run — busy-wait on task 0.
+            if sched.tasks[0].state == State::Dead {
+                restore_irqs(flags);
+                return;
+            }
+            sched.tasks[0].state = State::Running;
+            sched.current = 0;
+            restore_irqs(flags);
+            return;
+        }
+        if next == old {
             restore_irqs(flags);
             return;
         }
@@ -401,6 +420,48 @@ fn task_entry_addr() -> u64 {
         );
     }
     addr
+}
+
+/// Block the current task until `wake(id)` is called for its ID.
+///
+/// Immediately yields to the next runnable task.
+/// Returns `None` if there is no next runnable task (caller should retry).
+pub fn block_current() {
+    let flags = save_and_disable_irqs();
+    unsafe {
+        let sched = SCHED.get().as_mut().expect("sched not init");
+        sched.tasks[sched.current].state = State::Blocked;
+    }
+    restore_irqs(flags);
+    yield_now();
+}
+
+/// Wake the task with the given `id`, moving it from Blocked → Runnable.
+///
+/// No-op if the task is not currently Blocked.
+pub fn wake(id: u64) {
+    let flags = save_and_disable_irqs();
+    unsafe {
+        let sched = SCHED.get().as_mut().expect("sched not init");
+        for t in sched.tasks.iter_mut() {
+            if t.id == id && t.state == State::Blocked {
+                t.state = State::Runnable;
+                break;
+            }
+        }
+    }
+    restore_irqs(flags);
+}
+
+/// Return the ID of the currently running task.
+pub fn current_id() -> u64 {
+    let flags = save_and_disable_irqs();
+    let id = unsafe {
+        let sched = SCHED.get().as_mut().expect("sched not init");
+        sched.tasks[sched.current].id
+    };
+    restore_irqs(flags);
+    id
 }
 
 /// Called from the PIT IRQ0 handler every 1 ms.

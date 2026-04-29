@@ -20,7 +20,7 @@ doctest = false
 bench = false
 
 [dependencies]
-spin                  = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex"] }
+spin                  = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "once"] }
 bitflags              = { version = "2",   default-features = false }
 linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
 

@@ -19,11 +19,13 @@ pub mod arch;
 pub mod boot;
 pub mod drivers;
 pub mod elf;
+pub mod ipc;
 pub mod mm;
 pub mod panic;
 pub mod sched;
 pub mod syscall;
 pub mod time;
+pub mod vfs;
 
 /// Higher-half kernel virtual base.
 ///
@@ -127,7 +129,17 @@ pub extern "C" fn kernel_main(handoff_ptr: usize, boot_magic: usize) -> ! {
     // ------------------------------------------------------------------
     m10_selftest();
 
-    drivers::uart::write_str("[kernel] M10 complete — halting.\r\n");
+    // ------------------------------------------------------------------
+    // M11: IPC — blocking message channels.
+    // ------------------------------------------------------------------
+    m11_selftest();
+
+    // ------------------------------------------------------------------
+    // M12: VFS — file descriptors, open/read/write/close.
+    // ------------------------------------------------------------------
+    m12_selftest();
+
+    drivers::uart::write_str("[kernel] M12 complete — halting.\r\n");
     arch::halt_forever()
 }
 
@@ -264,6 +276,66 @@ unsafe fn m8_init_and_test() {
             options(nostack, noreturn),
         );
     }
+}
+
+/// M12: VFS self-test.
+fn m12_selftest() {
+    use core::fmt::Write;
+
+    let mut w = drivers::uart::Writer;
+
+    // Open UART as fd 1 (stdout) and fd 2 (stderr), write via fd, close.
+    let fd1 = vfs::open_uart();
+    assert!(fd1 == 1 || fd1 >= 0, "m12: expected fd >= 0, got {fd1}");
+
+    let msg = b"[m12-test] VFS write via fd\r\n";
+    let written = vfs::write(fd1 as u32, msg);
+    assert_eq!(written, msg.len() as isize, "m12: write returned {written}");
+
+    vfs::close(fd1 as u32);
+
+    let _ = writeln!(w, "[m12-test] PASS");
+}
+
+/// M11: IPC blocking channel self-test.
+fn m11_selftest() {
+    use core::fmt::Write;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use ipc::{ChanId, Message};
+
+    let mut w = drivers::uart::Writer;
+
+    // Create a channel, spawn a producer task, consume from main.
+    let chan = ipc::create().expect("m11: create failed");
+
+    static CHAN_ID: AtomicU64 = AtomicU64::new(0);
+    CHAN_ID.store(chan.0 as u64, Ordering::Release);
+
+    fn producer() {
+        let id = ChanId(CHAN_ID.load(Ordering::Acquire) as u32);
+        for i in 0u8..4 {
+            let mut msg = Message::ZERO;
+            msg.data[0] = i;
+            ipc::send(id, msg);
+        }
+    }
+
+    // Re-init scheduler and spawn producer.
+    unsafe { sched::init() };
+    sched::spawn("ipc_producer", producer);
+
+    // Receive 4 messages, yielding to let producer run.
+    for expected in 0u8..4 {
+        let msg = loop {
+            if let Some(m) = ipc::try_recv(chan) { break m; }
+            sched::yield_now();
+        };
+        assert_eq!(msg.data[0], expected,
+            "m11: message {expected}: got {}", msg.data[0]);
+    }
+
+    ipc::destroy(chan);
+    let _ = writeln!(w, "[m11-test] PASS");
 }
 
 /// M10: preemptive scheduler self-test.
